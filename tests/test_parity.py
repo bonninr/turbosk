@@ -1,6 +1,7 @@
 """Every accelerated method against scikit-learn itself, bit for bit."""
 import pickle
 import warnings
+import zlib
 
 import numpy as np
 import pandas as pd
@@ -132,6 +133,13 @@ def fitted():
     return made
 
 
+def _sums():
+    return [zlib.crc32(np.ascontiguousarray(x)) for x in (X, HOLES, CODES, NUMBER)]
+
+
+SUMS = _sums()
+
+
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     # All that can be shared is: test_threads_by_work has the limits.
@@ -142,6 +150,7 @@ def _clean(monkeypatch):
     yield
     turbosk.uninstall()
     turbosk.set_threads(0)
+    assert _sums() == SUMS  # the tables are for all tests
 
 
 def outcome(f):
@@ -454,7 +463,7 @@ def test_arguments():
     check(lambda: StandardScaler().fit(X).transform())
     check(lambda: vars(RobustScaler().fit(X=X)))
     check(lambda: StandardScaler().fit(X).transform(X=X))
-    check(lambda: StandardScaler().fit(X).transform(X, copy=False))
+    check(lambda: StandardScaler().fit(X).transform(X.copy(), copy=False))
     check(lambda: DecisionTreeRegressor(max_depth=3, random_state=0).fit(X, NUMBER).predict(X=X))
     near = NearestNeighbors(n_neighbors=4, algorithm="kd_tree").fit(X[:, :3])
     check(lambda: near.kneighbors())
@@ -592,7 +601,9 @@ def left_out(name, loops) -> bool:
 CALLS = {
     "binarizer imputer maxabs robust standard standard_no_mean": ["each"],
     "bins bins_sparse": ["bins"],
-    "bins_dense onehot_dense ordinal ordinal_unknown target": ["values"],
+    "bins_dense": ["bins dense"],
+    "onehot_dense": ["dense places"],
+    "ordinal ordinal_unknown target": ["values"],
     "onehot onehot_infrequent": ["places"],
     "normalizer": ["normalize"],
     "quantile": ["quantiles"],

@@ -367,10 +367,11 @@ def _python(code, **changed):
 
 
 def test_instructions():
-    """The sets that nobody has tried yet are not in use unless asked for."""
+    """The set that nobody has tried yet is not in use unless asked for."""
     code = "import turbosk._core as c; print(c.simd())"
     usual = _python(code)
-    assert usual[0] in ("avx2", "baseline")
+    assert usual[0] in ("avx2", "sse4", "baseline")
+    assert _python(code, TURBOSK_SIMD="sse4") == ["baseline" if usual == ["baseline"] else "sse4"]
     assert _python(code, TURBOSK_SIMD="unheard of") == usual
     assert _python(code, TURBOSK_SIMD="baseline") == _python(code, TURBOSK_BASELINE="1") == ["baseline"]
 
@@ -662,6 +663,23 @@ def test_other_rounding(other_rounding, shared):  # noqa: F811
         check(lambda: _fitted(model, CODES, target))
         check(lambda: _fitted(model, CODES, target, method="fit_transform"))
     assert not {"quantiles", "splines", "nearest", "predict", "labels", "target_means", "fold_means"} & set(shared)
+
+
+@pytest.mark.parametrize("threads", [1, 24])
+def test_dense_one_hot(threads):
+    turbosk.set_threads(threads)
+    for n in (1, 130, len(X)):
+        for x in (CODES[:n], np.asfortranarray(CODES[:n].astype(int)), CODES[:n, :1], CODES[:n].astype("f4")):
+            for unknown in ("ignore", "error", "infrequent_if_exist", "warn"):
+                for fitted in (CODES.astype(x.dtype)[:, : x.shape[1]], CODES.astype(x.dtype)[CODES[:, 0] < 9, : x.shape[1]]):
+                    for more in ({}, {"dtype": np.float32}, {"drop": "first"}):
+                        model = OneHotEncoder(sparse_output=False, handle_unknown=unknown, **more).fit(fitted)
+                        check(lambda: model.transform(x))
+        for bins in (2, 40):
+            model = KBinsDiscretizer(bins, encode="onehot-dense", strategy="uniform").fit(X)
+            check(lambda: model.transform(X[:n]))
+            check(lambda: model.transform(X[:n].astype("f4")))
+    assert not np.shares_memory(model.transform(X), model.transform(X))
 
 
 def test_reports():

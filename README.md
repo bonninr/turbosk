@@ -11,9 +11,10 @@ Status: draft. Tested on Linux x64 with Python 3.13 and scikit-learn 1.10. Needs
 
 ## What is faster
 
-- **Preprocessing**: `transform` of the encoders (`OrdinalEncoder`, `TargetEncoder`, `OneHotEncoder` with sparse output), the scalers, `KBinsDiscretizer`, `QuantileTransformer`, `PowerTransformer`, `PolynomialFeatures`, `SplineTransformer`, `SimpleImputer`, `Normalizer` and `Binarizer`.
+- **Preprocessing**: `transform` of the encoders (`OrdinalEncoder`, `TargetEncoder`, `OneHotEncoder`), the scalers, `KBinsDiscretizer`, `QuantileTransformer`, `PowerTransformer`, `PolynomialFeatures`, `SplineTransformer`, `SimpleImputer`, `Normalizer` and `Binarizer`.
 - **Fitting**: `StandardScaler`, `RobustScaler`, `QuantileTransformer`, `PowerTransformer`, `KBinsDiscretizer` (not k-means), `SimpleImputer` (mean, median, most frequent) and the encoders, with `TargetEncoder.fit_transform`.
 - **Predictions**: decision trees, forests, bagging and AdaBoost of trees, gradient boosting, `IsolationForest`, `GaussianNB` and nearest neighbours found in a tree.
+- **Data frames**: all of these, for frames of numbers. The encoders take frames with columns of any kind: text, numbers, categories, booleans, with missing values. `ColumnTransformer` takes the columns out of a frame once and puts the results together on all cores.
 - **Labels and scores**: `OrdinalEncoder` and `OneHotEncoder` on arrays of strings, `LabelEncoder`, `classification_report`, and `roc_auc_score` and `average_precision_score` with several classes.
 
 Speed-up over scikit-learn 1.10.0, 200,000 rows of 20 columns, 23 threads on a 12-core AMD Ryzen 9 3900X under Linux, median of 5 rounds (`python bench/bench.py`). Geometric mean of all 41 cases: **37.71x**.
@@ -84,32 +85,38 @@ Common cases run in C++ loops that do the arithmetic of scikit-learn in the same
 - **Trees**: nodes are packed into half the space with brothers side by side, thresholds become whole numbers, and many rows go down a tree together.
 - **Neighbours**: the tree of scikit-learn is searched with the points of each leaf in columns.
 - **Encoders**: categories become codes of one byte that point into small tables. `fit` sees the different values of each column only, and `TargetEncoder.fit_transform` adds up all folds in one pass.
+- **Columns of a frame**: the encoders number the different values of a column, once for all steps of a `ColumnTransformer`. scikit-learn's own code encodes these few values, and the result is written out by number.
 - **Quantiles**: a sample of the rows says between which values each quantile lies, one pass collects these, and numpy applies its formula to them.
 - **`PowerTransformer`**: one search per column on threads of its own, with the logarithms taken once. All logarithms and powers come from numpy's own loops.
 - **Sums of columns** (`StandardScaler.fit`, the mean in `SimpleImputer`): several columns at once, row after row as in numpy.
-- **Rounding**: compilers for ARM may round a product and a sum once. Loops that stand in for compiled code are compared with it before their first use in a process, and scikit-learn does the work where a bit differs.
+- **Rounding**: compilers for ARM may round a product and a sum once. Loops that stand in for compiled code are compared with it once in a process, as soon as there is enough to do for them. Before that, and where a bit differs, scikit-learn does the work.
+- **Small calls**: most of their time goes to checks. The names of features and parameters, signatures and the counts of a report are found out once.
 - **ROC areas**: scores are put in order digit by digit, for all classes at once.
 
 All other cases run scikit-learn's own code on threads: transforms and predictions treat the rows of `X` one by one, fits treat the columns one by one. The number of threads follows the size of the work, and small arrays go through in one piece.
 
-- Sparse and pandas inputs, subclasses and `copy=False` go to scikit-learn in one piece.
+- Sparse inputs, frames of other libraries, subclasses and `copy=False` go to scikit-learn in one piece. So do frames whose names differ from those of the fit, and frames where only some columns are plain numbers, unless an encoder gets them.
+- Columns with few repeated values, fewer than four rows for each, go to scikit-learn: numbering them would not pay.
 - The configuration of the calling thread (`config_context`) applies to all parts.
 - Random numbers are drawn as in one call, and the generator ends in the same state.
-- Calls from other threads run in one piece: with `n_jobs` the cores are already taken.
+- Calls from other threads run in one piece: those of joblib share the cores already.
+- `n_jobs` stays as it is for scikit-learn's own code. Forests, bagging, `IsolationForest` and nearest neighbours take the loops with any `n_jobs`. The parts that bagging adds up depend on it, and the loops add up the same parts.
+- Where the system refuses a thread, those that there are do the work.
 - When a part raises or warns, the call runs again in one piece.
 - Linear models and naive Bayes on counts stay in one piece: the last bits of their sums depend on the shape of the array.
 - Text features stay as they are: Python tokenises in one thread.
 
-Random forests with `n_jobs` differ in the last bits from call to call in scikit-learn itself, and still do.
+Random forests with `n_jobs` add up their trees in the order in which the jobs finish, so scikit-learn's own results differ in the last bits from call to call. With turbosk they are those of `n_jobs=1`, each time.
 
 ## Instruction sets
 
-On x86-64 the loops exist for the baseline and for AVX2, chosen at run time. `TURBOSK_SIMD` names a set to use instead, where the processor has it:
+On x86-64 the loops exist for the baseline, for SSE4 and for AVX2, chosen at run time. `TURBOSK_SIMD` names a set to use instead, where the processor has it:
 
 | `TURBOSK_SIMD` | Loops | State |
 |---|---|---|
-| `baseline` | what every processor of the platform has | tested, default without AVX2 |
-| `sse4` | x86-64-v2: SSE4.2, SSSE3, POPCNT | untested, off unless named |
+| `avx2` | AVX2, BMI2, POPCNT | tested, default where it is there |
+| `sse4` | x86-64-v2: SSE4.2, SSSE3, POPCNT | tested, default without AVX2 |
+| `baseline` | what every processor of the platform has | tested, default for the rest |
 | `neon` | ARM64 with NEON | untested, off unless named |
 
 `TURBOSK_BASELINE=1` does the same as `TURBOSK_SIMD=baseline`.
@@ -125,4 +132,4 @@ Building needs a C++20 compiler.
 
 ## Roadmap
 
-- Dense one-hot output and text features with kernels of their own.
+- Text features and `inverse_transform` with kernels of their own.

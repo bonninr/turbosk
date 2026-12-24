@@ -18,7 +18,8 @@ struct Text {
 constexpr int kNone = 0, kMissing = -1;  // None and NaN, which are values too
 
 bool operator==(const Text& a, const Text& b) {
-  return a.kind == b.kind && a.bytes == b.bytes && std::memcmp(a.data, b.data, static_cast<std::size_t>(a.bytes)) == 0;
+  if (a.kind != b.kind || a.bytes != b.bytes) return false;
+  return a.bytes == 0 || std::memcmp(a.data, b.data, static_cast<std::size_t>(a.bytes)) == 0;
 }
 
 u64 hash(const Text& t) {
@@ -377,6 +378,37 @@ bool spread(const std::vector<py::array>& codes, const py::array& small, const s
   return true;
 }
 
+// The rows of a table with a one in each of their places, and zeros. A negative
+// place stands for none. False if one lies outside.
+bool dense(const py::array& places, const py::array& out, int threads) {
+  return by_float(out, [&](auto type) {
+    using T = decltype(type);
+    T* const to = writable<T>(out, 2);
+    const i64 n = out.shape(0), width = out.shape(1);
+    require(n > 0 && width > 0 && places.shape(0) % n == 0);
+    const i32* const from = solid<i32>(places, 1);
+    const i64 m = places.shape(0) / n, step = std::max<i64>(1, 2048 / width);
+    py::gil_scoped_release free;
+    const bool stream = past_caches(static_cast<std::size_t>(n * width) * sizeof(T) + static_cast<std::size_t>(n * m) * sizeof(i32));
+    return share(n, step, threads, [&](i64 lo, i64 hi) {
+      Out<T> writer(to + lo * width, static_cast<std::size_t>(step * width), stream);
+      for (i64 at = lo; at < hi; at += step) {
+        const i64 rows = std::min(step, hi - at);
+        T* row = writer.take();
+        std::fill_n(row, rows * width, T{0});
+        for (i64 i = 0; i < rows; ++i, row += width)
+          for (const i32* p = from + (at + i) * m; p != from + (at + i + 1) * m; ++p) {
+            if (*p >= width) return false;
+            if (*p >= 0) row[*p] = T{1};
+          }
+        writer.give(static_cast<std::size_t>(rows * width));
+      }
+      writer.close();
+      return true;
+    });
+  });
+}
+
 // The places of ones in a sparse result, row after row: tables[j, code] for the
 // codes of column j, -1 for none, and with `ends` where each row ends. How many
 // there are.
@@ -534,6 +566,7 @@ void add_tables(py::module_& m) {
   m.def("number_strings", &number_strings);
   m.def("spread", &spread);
   m.def("places", &places);
+  m.def("dense", &dense);
   m.def("first_rows", &first_rows);
   m.def("occurrences", &occurrences);
   m.def("beside", &beside);

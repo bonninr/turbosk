@@ -265,20 +265,27 @@ def _sparse(X, width, dtype, write):
     return _align_api_if_sparse(sparse.csr_array((data, places, indptr), shape=(n, width)))
 
 
+def _dense(X, width, dtype, write):
+    """The same as a table."""
+    places, out = np.empty(X.size, np.int32), np.empty((len(X), width), dtype)
+    return out if write(places) and _core.dense(places, out, workers(X.size + out.size // 4)) else None
+
+
 def discretize(self, X):
-    if X.dtype != np.float64 or self.dtype not in (None, np.float64) or self.encode == "onehot-dense":
+    if X.dtype != np.float64 or self.dtype not in (None, np.float64):
         return None
     edges = [np.ascontiguousarray(e[1:-1]) for e in self.bin_edges_]
     if self.encode == "ordinal":
         out = np.empty(X.shape, X.dtype, order=_layout(X))
         return out if _core.bins(X, edges, None, out, workers(2 * X.size)) else None
     encoder = self._encoder
-    if encoder._drop_idx_after_grouping is not None or encoder._infrequent_enabled or not encoder.sparse_output:
+    if encoder._drop_idx_after_grouping is not None or encoder._infrequent_enabled:
         return None
     if [len(c) for c in encoder.categories_] != [len(e) + 1 for e in edges]:
         return None
     begin = np.cumsum([0, *encoder._n_features_outs]).astype(np.int32)
-    return _sparse(X, int(begin[-1]), X.dtype, lambda places: _core.bins(X, edges, begin[:-1], places, workers(2 * X.size)))
+    make = _sparse if encoder.sparse_output else _dense
+    return make(X, int(begin[-1]), X.dtype, lambda places: _core.bins(X, edges, begin[:-1], places, workers(2 * X.size)))
 
 
 def _numbers(categories, dtype) -> bool:
@@ -307,15 +314,19 @@ def _plain_categories(self) -> bool:
 def one_hot(original):
     def transform(self, X):
         cats, m = self.categories_, X.shape[1]
-        if self._drop_idx_after_grouping is not None or not self.sparse_output:
+        if self._drop_idx_after_grouping is not None:
             return None
         counts = [len(c) for c in cats]
         direct = _plain_categories(self) and self._n_features_outs == counts
-        if not _worth(X, cats, direct) or not _numbers(cats, X.dtype):
+        if not _worth(X, cats, direct) or not _numbers(cats, X.dtype) or not (direct or self.sparse_output):
             return None
+        most, make = 0, _sparse  # the worst that `places` may find
         if direct:
             begin = np.cumsum([0, *counts], dtype=np.int32)
             tables, dtype = np.arange(-1, max(counts), dtype=np.int32) + begin[:-1, None], np.dtype(np.float64)
+            if not self.sparse_output:
+                tables[:, 0] = -1
+                most, make = int(self.handle_unknown == "ignore"), _dense
         else:
             known = probe(cats)
             small = original(self, known)
@@ -324,7 +335,7 @@ def one_hot(original):
             tables, begin, dtype = np.zeros((m, len(known) + 1), np.int32), small.shape, small.data.dtype
             tables[:, 1:] = small.indices.reshape(known.shape).T
         encoder = _core.Encoder([np.ascontiguousarray(c) for c in cats])
-        return _sparse(X, int(begin[-1]), dtype, lambda places: not encoder.places(X, tables, places, workers(2 * X.size)))
+        return make(X, int(begin[-1]), dtype, lambda places: encoder.places(X, tables, places, workers(2 * X.size)) <= most)
 
     return transform
 

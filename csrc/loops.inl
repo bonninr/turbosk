@@ -317,6 +317,61 @@ i64 collect(const T* x, i64 n, i64 ranges, const T* low, const T* high, T* to, i
       }
     }
   }
+#elif defined(__SSE2__) || defined(_M_X64)
+  constexpr i64 kMost = 32;
+  if (ranges <= kMost) {
+    __m128i under[kMost];
+    for (i64 k = 0; k < ranges; ++k) under[k] = _mm_setzero_si128();
+    if constexpr (sizeof(T) == 8) {
+      __m128d l[kMost], h[kMost];
+      for (i64 k = 0; k < ranges; ++k) l[k] = _mm_set1_pd(low[k]), h[k] = _mm_set1_pd(high[k]);
+      for (; i + 2 <= n; i += 2) {
+        const __m128d v = _mm_loadu_pd(x + i);
+        __m128d in = _mm_setzero_pd();
+        for (i64 k = 0; k < ranges; ++k) {
+          const __m128d less = _mm_cmplt_pd(v, l[k]);
+          under[k] = _mm_sub_epi64(under[k], _mm_castpd_si128(less));
+          in = _mm_or_pd(in, _mm_andnot_pd(less, _mm_cmple_pd(v, h[k])));
+        }
+        const int set = _mm_movemask_pd(in);
+        _mm_storel_pd(to + kept, v);
+        kept += set & 1;
+        _mm_storeh_pd(to + kept, v);
+        kept += set >> 1;
+      }
+      for (i64 k = 0; k < ranges; ++k) {
+        alignas(16) i64 parts[2];
+        _mm_store_si128(reinterpret_cast<__m128i*>(parts), under[k]);
+        below[k] += parts[0] + parts[1];
+      }
+    } else {
+      __m128 l[kMost], h[kMost];
+      for (i64 k = 0; k < ranges; ++k) l[k] = _mm_set1_ps(low[k]), h[k] = _mm_set1_ps(high[k]);
+      for (; i + 4 <= n; i += 4) {
+        const __m128 v = _mm_loadu_ps(x + i);
+        __m128 in = _mm_setzero_ps();
+        for (i64 k = 0; k < ranges; ++k) {
+          const __m128 less = _mm_cmplt_ps(v, l[k]);
+          under[k] = _mm_sub_epi32(under[k], _mm_castps_si128(less));
+          in = _mm_or_ps(in, _mm_andnot_ps(less, _mm_cmple_ps(v, h[k])));
+        }
+        const int set = _mm_movemask_ps(in);
+        _mm_store_ss(to + kept, v);
+        kept += set & 1;
+        _mm_store_ss(to + kept, _mm_shuffle_ps(v, v, 1));
+        kept += set >> 1 & 1;
+        _mm_store_ss(to + kept, _mm_movehl_ps(v, v));
+        kept += set >> 2 & 1;
+        _mm_store_ss(to + kept, _mm_shuffle_ps(v, v, 3));
+        kept += set >> 3;
+      }
+      for (i64 k = 0; k < ranges; ++k) {
+        alignas(16) i32 parts[4];
+        _mm_store_si128(reinterpret_cast<__m128i*>(parts), under[k]);
+        for (int p = 0; p < 4; ++p) below[k] += parts[p];
+      }
+    }
+  }
 #endif
   for (; i < n; ++i) {
     const T v = x[i];
@@ -724,6 +779,19 @@ void apart(const double* q, const double* points, i64 step, i64 n, i64 m, double
     }
     _mm256_storeu_pd(out + i, sum);
   }
+#elif defined(__SSE2__) || defined(_M_X64)
+  for (i64 i = 0; i < n; i += 4) {
+    __m128d a = _mm_setzero_pd(), b = a;
+    for (i64 j = 0; j < m; ++j) {
+      const __m128d own = _mm_set1_pd(q[j]);
+      const double* const p = points + j * step + i;
+      const __m128d d = _mm_sub_pd(own, _mm_loadu_pd(p)), e = _mm_sub_pd(own, _mm_loadu_pd(p + 2));
+      a = _mm_add_pd(a, _mm_mul_pd(d, d));
+      b = _mm_add_pd(b, _mm_mul_pd(e, e));
+    }
+    _mm_storeu_pd(out + i, a);
+    _mm_storeu_pd(out + i + 2, b);
+  }
 #else
   for (i64 i = 0; i < n; ++i) out[i] = 0.0;
   for (i64 j = 0; j < m; ++j) {
@@ -739,20 +807,37 @@ void apart(const double* q, const double* points, i64 step, i64 n, i64 m, double
 
 // ---- Targets by category ----------------------------------------------------
 
+#if defined(__SSE2__) || defined(_M_X64)
+// All bits set, but for one of eight numbers in each row.
+struct Others {
+  alignas(32) i64 of[8][8];
+  constexpr Others() : of{} {
+    for (int k = 0; k < 8; ++k)
+      for (int f = 0; f < 8; ++f) of[k][f] = f == k ? 0 : -1;
+  }
+  const double* but(int fold) const { return reinterpret_cast<const double*>(of[fold]); }
+};
+constexpr Others kOthers;
+#endif
+
 // sums[code][f] of the y in all folds but f, for eight folds, row after row as
 // one loop per fold would add them. A zero in place of a y changes no sum: none
 // of them is a zero with a sign.
 void fold_sums(const u8* codes, const u8* folds, const double* y, i64 n, double* sums) {
 #ifdef __AVX2__
-  alignas(32) i64 all[8][8];
-  for (int k = 0; k < 8; ++k)
-    for (int f = 0; f < 8; ++f) all[k][f] = f == k ? 0 : -1;
   for (i64 i = 0; i < n; ++i) {
     double* const to = sums + 8 * codes[i];
-    const double* const mask = reinterpret_cast<const double*>(all[folds[i]]);
+    const double* const mask = kOthers.but(folds[i]);
     const __m256d v = _mm256_set1_pd(y[i]);
     _mm256_store_pd(to, _mm256_add_pd(_mm256_load_pd(to), _mm256_and_pd(v, _mm256_load_pd(mask))));
     _mm256_store_pd(to + 4, _mm256_add_pd(_mm256_load_pd(to + 4), _mm256_and_pd(v, _mm256_load_pd(mask + 4))));
+  }
+#elif defined(__SSE2__) || defined(_M_X64)
+  for (i64 i = 0; i < n; ++i) {
+    double* const to = sums + 8 * codes[i];
+    const double* const mask = kOthers.but(folds[i]);
+    const __m128d v = _mm_set1_pd(y[i]);
+    for (int f = 0; f < 8; f += 2) _mm_store_pd(to + f, _mm_add_pd(_mm_load_pd(to + f), _mm_and_pd(v, _mm_load_pd(mask + f))));
   }
 #else
   for (i64 i = 0; i < n; ++i) {
@@ -765,16 +850,23 @@ void fold_sums(const u8* codes, const u8* folds, const double* y, i64 n, double*
 // The same for the squares of the distances from means[code][f].
 void fold_squares(const u8* codes, const u8* folds, const double* y, i64 n, const double* means, double* sums) {
 #ifdef __AVX2__
-  alignas(32) i64 all[8][8];
-  for (int k = 0; k < 8; ++k)
-    for (int f = 0; f < 8; ++f) all[k][f] = f == k ? 0 : -1;
   for (i64 i = 0; i < n; ++i) {
     double* const to = sums + 8 * codes[i];
-    const double *const mean = means + 8 * codes[i], *const mask = reinterpret_cast<const double*>(all[folds[i]]);
+    const double *const mean = means + 8 * codes[i], *const mask = kOthers.but(folds[i]);
     const __m256d v = _mm256_set1_pd(y[i]);
     const __m256d a = _mm256_sub_pd(v, _mm256_load_pd(mean)), b = _mm256_sub_pd(v, _mm256_load_pd(mean + 4));
     _mm256_store_pd(to, _mm256_add_pd(_mm256_load_pd(to), _mm256_and_pd(_mm256_mul_pd(a, a), _mm256_load_pd(mask))));
     _mm256_store_pd(to + 4, _mm256_add_pd(_mm256_load_pd(to + 4), _mm256_and_pd(_mm256_mul_pd(b, b), _mm256_load_pd(mask + 4))));
+  }
+#elif defined(__SSE2__) || defined(_M_X64)
+  for (i64 i = 0; i < n; ++i) {
+    double* const to = sums + 8 * codes[i];
+    const double *const mean = means + 8 * codes[i], *const mask = kOthers.but(folds[i]);
+    const __m128d v = _mm_set1_pd(y[i]);
+    for (int f = 0; f < 8; f += 2) {
+      const __m128d d = _mm_sub_pd(v, _mm_load_pd(mean + f));
+      _mm_store_pd(to + f, _mm_add_pd(_mm_load_pd(to + f), _mm_and_pd(_mm_mul_pd(d, d), _mm_load_pd(mask + f))));
+    }
   }
 #else
   for (i64 i = 0; i < n; ++i) {

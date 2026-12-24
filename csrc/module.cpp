@@ -51,8 +51,8 @@ struct Choice {
   const char* name;
 };
 
-// TURBOSK_SIMD asks for a set of instructions. Those that are not tested yet
-// have to be asked for.
+// TURBOSK_SIMD asks for a set of instructions. The one that is not tested yet,
+// NEON, has to be asked for.
 Choice choose() {
   const char* const wish = std::getenv("TURBOSK_SIMD");
   const char* const plain = std::getenv("TURBOSK_BASELINE");  // for tests
@@ -65,6 +65,9 @@ Choice choose() {
 #endif
 #ifdef TURBOSK_AVX2
   if (set != "baseline" && has_avx2()) return {&kAvx2, "avx2"};
+#endif
+#ifdef TURBOSK_SSE4
+  if (set != "baseline" && has_sse4()) return {&kSse4, "sse4"};
 #endif
   return {&kBaseline, "baseline"};
 }

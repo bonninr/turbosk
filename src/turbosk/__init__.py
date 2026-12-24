@@ -7,8 +7,9 @@ Programs stay as they are. The methods in METHODS treat the rows or the columns
 of X one by one, so threads share them out. Common cases run in loops of
 turbosk's own, which do the arithmetic of scikit-learn in its order; for the
 others each thread runs scikit-learn's own code. The values are the same bit for
-bit. Sparse and pandas inputs, subclasses and everything not listed go to
-scikit-learn untouched.
+bit. Frames of pandas are taken apart for these loops, and results go back into
+one where set_output asks for it. Sparse inputs, subclasses and everything not
+listed go to scikit-learn untouched.
 """
 from __future__ import annotations
 

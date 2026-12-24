@@ -123,8 +123,6 @@ def plain(estimator, cls, X) -> bool:
     another array, and the cores free."""
     if not is_table(X) or type(estimator) is not cls:
         return False
-    if getattr(estimator, "encode", "") == "onehot-dense" or (cls is OneHotEncoder and not estimator.sparse_output):
-        return False  # nearly all of the time goes to writing the large result
     if getattr(estimator, "copy", True) is not True:
         return False  # the result may have to be X itself
     if hasattr(estimator, "_sklearn_output_config") or hasattr(estimator, "feature_names_in_"):
@@ -146,6 +144,8 @@ def _fits(estimator, cls, X, kwargs) -> bool:
         return False
     if _work(estimator, X) < MIN_ITEMS * HELD.get(cls, 1):
         return False
+    if getattr(estimator, "encode", "") == "onehot-dense" or (cls is OneHotEncoder and not estimator.sparse_output):
+        return False  # nearly all of the time goes to writing the large result
     if not plain(estimator, cls, X):
         return False
     # In bagging the jobs add up what is theirs first.
