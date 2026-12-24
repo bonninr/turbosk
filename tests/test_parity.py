@@ -21,7 +21,6 @@ from sklearn.ensemble import (
     RandomForestClassifier,
     RandomForestRegressor,
 )
-from sklearn.feature_extraction.text import CountVectorizer, HashingVectorizer, TfidfVectorizer
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
 from sklearn.metrics import average_precision_score, classification_report, precision_recall_fscore_support, roc_auc_score
@@ -240,6 +239,19 @@ def test_settings(fitted):
     check(lambda: clone(imputer).transform(HOLES))  # not fitted
     check(lambda: tree.predict(X.astype("f4"), check_input=False))
     check(lambda: Binarizer().fit(X).transform(X, copy=True))
+
+
+def test_boosting_unchecked(fitted):
+    lost = X.copy()
+    lost[::3, ::2] = np.nan
+
+    def predict(model):
+        with sklearn.config_context(assume_finite=True):
+            return model.predict(lost)
+
+    check(lambda: predict(fitted["boosting"]))
+    check(lambda: list(fitted["boosting"].staged_predict(X)))
+    check(lambda: GradientBoostingClassifier(n_estimators=6, max_depth=5, random_state=1).fit(X, LABEL).predict_proba(X))
 
 
 def test_in_place(fitted):
@@ -503,34 +515,13 @@ def test_scores():
     check(lambda: roc_auc_score(table * 2, scores))
 
 
-def test_text():
-    words = np.array(["Ab", "cd", "ef", "the", "of", "gh", "ij", "x", "\u00e9t\u00e9", "zz9"])
-    texts = [" ".join(words[rng.integers(0, 10, rng.integers(0, 12))]) for _ in range(400)]
-    for options in (
-        {},
-        {"ngram_range": (1, 3)},
-        {"ngram_range": (2, 2), "stop_words": "english", "max_df": 0.5, "min_df": 2},
-        {"ngram_range": (1, 2), "max_features": 20},
-        {"ngram_range": (1, 2), "max_features": 20, "min_df": 3, "strip_accents": "unicode"},
-        {"ngram_range": (1, 2), "min_df": 5000},
-        {"ngram_range": (1, 2), "tokenizer": tuple, "token_pattern": None},
-        {"ngram_range": (1, 2), "tokenizer": lambda text: [1, 2], "token_pattern": None},
-        {"analyzer": "char_wb", "ngram_range": (1, 3), "max_df": 100},
-        {"ngram_range": (1, 2), "binary": True, "dtype": np.float32},
-        {"ngram_range": (1, 2), "vocabulary": ["cd", "cd ef"]},
-    ):
-        for vectorizer in (CountVectorizer(**options), TfidfVectorizer(**{**options, "dtype": np.float64})):
-            check(lambda: (vectorizer.fit_transform(texts), vectorizer.__dict__.get("vocabulary_"), vectorizer.transform(texts[::-1])))
-    check(lambda: HashingVectorizer(ngram_range=(1, 2)).transform(texts))
-
-
 CALLS = {
-    "binarizer bins bins_sparse bins_dense normalizer normalizer_max ordinal ordinal_unknown quantile quantile_normal imputer "
-    "tree tree_labels bayes boosting boosting_labels onehot onehot_ignore onehot_dense onehot_infrequent target target_labels "
+    "binarizer bins bins_sparse normalizer normalizer_max ordinal ordinal_unknown quantile quantile_normal imputer "
+    "tree tree_labels bayes boosting boosting_labels onehot onehot_ignore onehot_infrequent target target_labels "
     "standard standard_no_mean minmax maxabs robust power power_plain power_box_cox polynomial polynomial_fortran spline "
     "spline_sparse spline_periodic extra_tree extra_tree_labels forest forest_labels extra_trees extra_trees_labels isolation "
     "isolation_features ada ada_labels bagging bagging_labels near near_labels near_numbers": True,
-    "imputer_in_place robust_in_place boosting_from_ridge bagging_ridge near_brute": False,
+    "bins_dense onehot_dense imputer_in_place robust_in_place boosting_from_ridge bagging_ridge near_brute": False,
 }
 
 

@@ -98,11 +98,11 @@ def encode(original):
 
 
 def map_to_integer(original):
-    """The same table, read without a Python loop over an array."""
+    """The same table for an array of strings, read without a Python loop."""
 
     @functools.wraps(original)
     def _map_to_integer(values, uniques):
-        if type(values) is not np.ndarray or values.dtype.kind not in "OU" or values.ndim != 1 or not len(values):
+        if type(values) is not np.ndarray or values.dtype.kind != "U" or values.ndim != 1 or not len(values):
             return original(values, uniques)
         return np.fromiter(map(_nandict(uniques).__getitem__, values.tolist()), int, len(values))
 

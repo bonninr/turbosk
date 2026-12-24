@@ -3,18 +3,20 @@ thread runs scikit-learn's own method on some of the rows."""
 from __future__ import annotations
 
 import functools
+import platform
 import threading
 
 import numpy as np
 import scipy.sparse as sparse
 from joblib import effective_n_jobs
 from sklearn import config_context, get_config
+from sklearn.preprocessing import OneHotEncoder
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor, ExtraTreeClassifier, ExtraTreeRegressor
 from turbonum import split
 
 MIN_ITEMS = 1 << 17
 MIN_QUERIES = 1 << 11  # rows, for a search in a tree: far more work per item
-CHUNK = 1 << 16  # items worked on at a time, to stay within the cache
+CHUNK = 1 << 18  # items worked on at a time, to stay within the cache
 TREES = (DecisionTreeClassifier, DecisionTreeRegressor, ExtraTreeClassifier, ExtraTreeRegressor)
 
 
@@ -116,6 +118,8 @@ def _fits(estimator, cls, X, kwargs) -> bool:
             return False
     elif X.size * max(1, len(getattr(estimator, "estimators_", ())) // 8) < MIN_ITEMS:
         return False
+    if getattr(estimator, "encode", "") == "onehot-dense" or (cls is OneHotEncoder and not estimator.sparse_output):
+        return False  # nearly all of the time goes to writing the large result
     if getattr(estimator, "copy", True) is not True:
         return False  # the result may have to be X itself
     if hasattr(estimator, "_sklearn_output_config") or hasattr(estimator, "feature_names_in_"):
@@ -141,6 +145,24 @@ def by_rows(cls, original):
         return original(self, *args, **kwargs)
 
     return method
+
+
+def predict_stages(original):
+    """The trees of gradient boosting added up, in the threads of a split call:
+    scikit-learn holds the interpreter's lock here, but not in tree_.predict."""
+
+    @functools.wraps(original)
+    def predict_stages(estimators, X, scale, out):
+        # Elsewhere a compiler may join the multiplication and the addition.
+        known = platform.machine().lower() in ("amd64", "x86_64") and not sparse.issparse(X)
+        # Without the check for NaN, the two would send it different ways.
+        if not known or not split.in_worker() or get_config()["assume_finite"]:
+            return original(estimators, X, scale, out)
+        for stage in estimators:
+            for k, tree in enumerate(stage):
+                out[:, k] += scale * tree.tree_.predict(X).ravel()
+
+    return predict_stages
 
 
 def in_place(cls, original):

@@ -17,7 +17,6 @@ from sklearn.ensemble import (
     RandomForestClassifier,
     RandomForestRegressor,
 )
-from sklearn.feature_extraction.text import CountVectorizer
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import classification_report, roc_auc_score
 from sklearn.naive_bayes import GaussianNB
@@ -60,7 +59,6 @@ CALLS = {
         "KBinsDiscretizer, one-hot": (KBinsDiscretizer(), x),
         "OrdinalEncoder": (OrdinalEncoder(), codes),
         "OneHotEncoder": (OneHotEncoder(), codes),
-        "OneHotEncoder, dense": (OneHotEncoder(sparse_output=False), codes[:, :5]),
         "TargetEncoder": (TargetEncoder(), codes),
         "PowerTransformer": (PowerTransformer(), x),
         "SplineTransformer": (SplineTransformer(), x[:, :5]),
@@ -105,20 +103,13 @@ def others():
     guess = np.where(rng.random(5 * N) < 0.3, rng.integers(0, 5, 5 * N), label)
     chance = rng.random((N, 5))
     chance /= chance.sum(axis=1, keepdims=True)
-    letters = np.array(list("abcdefghijklmnopqrstuvwxyz"))
-    words = np.array(["".join(rng.choice(letters, rng.integers(2, 10))) for _ in range(20_000)])
-    often = 1 / np.arange(1, len(words) + 1)
-    texts = [" ".join(rng.choice(words, 100, p=often / often.sum())) for _ in range(1500)]
-    names = words[:50][rng.integers(0, 50, (N, 2))]
-    objects = names.astype(object)
+    words = np.array([f"category {i}" for i in range(50)])
+    names = words[rng.integers(0, 50, (N, 2))]
     encoder, labels = OrdinalEncoder().fit(names), LabelEncoder().fit(label)
     return {
         "TargetEncoder, fit_transform": lambda: TargetEncoder().fit_transform(codes, number),
         "OrdinalEncoder, strings": lambda: encoder.transform(names),
-        "OrdinalEncoder, objects": lambda: encoder.transform(objects),
         "LabelEncoder, transform": lambda: labels.transform(guess),
-        "CountVectorizer, words": lambda: CountVectorizer().fit_transform(texts),
-        "CountVectorizer, pairs": lambda: CountVectorizer(ngram_range=(1, 2)).fit_transform(texts),
         "classification_report": lambda: classification_report(label, guess),
         "roc_auc_score, 5 classes": lambda: roc_auc_score(label[:N], chance, multi_class="ovr"),
     }
@@ -133,7 +124,9 @@ def calls(group):
     for name, (model, data) in CALLS[group].items():
         target = number[few] > 0 if sklearn.base.is_classifier(model) else number[few]
         method = "score_samples" if name == "IsolationForest" else group
-        found[name] = lambda f=getattr(model.fit(data[few], target), method), data=data: f(data)
+        model.fit(data[few], target)
+        # Looked up at each call: install changes the class.
+        found[name] = lambda model=model, method=method, data=data: getattr(model, method)(data)
     return found
 
 

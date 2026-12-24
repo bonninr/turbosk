@@ -10,12 +10,12 @@ subclasses and everything not listed go to scikit-learn untouched.
 """
 from __future__ import annotations
 
+import sklearn.ensemble._gb as _boosting
 import sklearn.metrics._ranking as _ranking
 import sklearn.preprocessing._encoders as _encoders
 import sklearn.preprocessing._target_encoder as _target
 import sklearn.utils._encode as _values
 from sklearn import ensemble, tree
-from sklearn.feature_extraction.text import CountVectorizer, _VectorizerMixin
 from sklearn.impute import SimpleImputer
 from sklearn.naive_bayes import GaussianNB
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor, NearestNeighbors
@@ -37,8 +37,8 @@ from sklearn.preprocessing import (
 )
 from turbonum import set_threads, split, threads
 
-from . import _encode, _text
-from ._calls import MIN_ITEMS, by_rows, in_place
+from . import _encode
+from ._calls import MIN_ITEMS, by_rows, in_place, predict_stages
 from ._fit import by_columns, power_fit
 
 __version__ = "0.1.0"
@@ -93,10 +93,8 @@ _STEPS = (
     (_encoders, "_encode", _encode.encode),
     (_values, "_encode", _encode.encode),
     (_values, "_map_to_integer", _encode.map_to_integer),
+    (_boosting, "predict_stages", predict_stages),
     (_ranking, "_average_binary_score", _encode.class_scores),
-    (_VectorizerMixin, "_word_ngrams", _text.word_ngrams),
-    (CountVectorizer, "_sort_features", _text.sort_features),
-    (CountVectorizer, "_limit_features", _text.limit_features),
 )
 
 _undo: list = []
