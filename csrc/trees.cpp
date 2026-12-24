@@ -5,11 +5,15 @@
 #include <cstring>
 #include <limits>
 
+#include "pool.h"
+
 namespace turbosk {
 namespace {
 
-constexpr i64 kRows = 64, kTogether = 8;
-constexpr int kFlat = 6;
+// Levels beyond the first ones that are gone through without a look at whether
+// the rows still move.
+constexpr int kFlat = 8;
+constexpr int kFirst = 4;  // levels to look up in all branches, if there are more than kTop
 
 template <class T>
 T item(const char* at) {
@@ -18,147 +22,198 @@ T item(const char* at) {
   return value;
 }
 
-float not_above(double x) {
-  const float near = static_cast<float>(x);
-  return near > x ? std::nextafter(near, -std::numeric_limits<float>::infinity()) : near;
+// The key of the largest float that is not above x: a float is above both or
+// above none.
+u32 key_not_above(double x) {
+  float near = static_cast<float>(x);
+  if (near > x) near = std::nextafter(near, -std::numeric_limits<float>::infinity());
+  near += 0.0f;  // one zero
+  u32 bits;
+  std::memcpy(&bits, &near, sizeof bits);
+  return bits ^ (static_cast<u32>(static_cast<i32>(bits) >> 31) | 0x80000000u);
 }
+
+void put(Node& node, u32 key, i64 left, i64 feature, bool missing_left) {
+  node = {key, static_cast<u32>(left) << 12 | (missing_left ? 1u << 11 : 0u) | static_cast<u32>(feature)};
+}
+void put(WideNode& node, u32 key, i64 left, i64 feature, bool missing_left) {
+  node = {key, static_cast<u32>(left), static_cast<u32>(feature), missing_left ? 1u : 0u};
+}
+i64 left_of(const Node& node) { return node.word >> 12; }
+i64 left_of(const WideNode& node) { return node.left; }
+i64 feature_of(const Node& node) { return node.word & (kFeatures - 1); }
+i64 feature_of(const WideNode& node) { return node.feature; }
 
 }  // namespace
 
-bool Trees::add(const Source& tree) {
-  const i64 root = static_cast<i64>(nodes_.size());
-  if (tree.count < 1 || root + tree.count > std::numeric_limits<i32>::max()) return false;
-  nodes_.resize(static_cast<std::size_t>(root + tree.count));
-  values_.resize(static_cast<std::size_t>((root + tree.count) * width_));
-  roots_.push_back(root);
+template <class N>
+bool Trees::build(const Source& tree, One& one, std::vector<N>& nodes) const {
+  nodes.resize(static_cast<std::size_t>(tree.count));
+  one.values.resize(static_cast<std::size_t>(tree.count * width_));
   // From the top, brothers side by side and what is below the left one next.
   struct Open {
     i64 from, to;
     int depth;
   };
-  std::vector<Open> open{{0, root, 0}};
-  int nearest = std::numeric_limits<int>::max(), farthest = 0;
-  i64 end = root + 1;
+  std::vector<Open> open{{0, 0, 0}};
+  int farthest = 0;
+  i64 end = 1, leaves = 0, depths = 0;
   while (!open.empty()) {
     const auto [from, to, depth] = open.back();
     open.pop_back();
     if (from < 0 || from >= tree.count) return false;
     const i64 left = item<i64>(tree.left + from * tree.left_step), right = item<i64>(tree.right + from * tree.right_step);
-    Node& node = nodes_[static_cast<std::size_t>(to)];
-    std::copy_n(tree.values + from * width_, width_, values_.begin() + to * width_);
+    N& node = nodes[static_cast<std::size_t>(to)];
     if (left < 0) {  // the way never leaves a leaf again
-      nearest = std::min(nearest, depth);
+      std::copy_n(tree.values + from * width_, width_, one.values.begin() + to * width_);
       farthest = std::max(farthest, depth);
-      node = {std::numeric_limits<float>::infinity(), 0, static_cast<i32>(to), 1};
+      depths += depth;
+      ++leaves;
+      put(node, ~0u, to, 0, true);
       continue;
     }
     i64 feature = item<i64>(tree.feature + from * tree.feature_step);
-    if (feature < 0 || feature >= tree.n_features || end + 2 > root + tree.count) return false;
+    if (feature < 0 || feature >= tree.n_features || end + 2 > tree.count) return false;
     if (tree.features) feature = tree.features[feature];
-    if (feature < 0) return false;
-    columns_ = std::max(columns_, feature + 1);
-    node = {not_above(item<double>(tree.threshold + from * tree.threshold_step)), static_cast<i32>(feature),
-            static_cast<i32>(end), tree.missing && item<unsigned char>(tree.missing + from * tree.missing_step) ? 1 : 0};
+    if (feature < 0 || feature >= columns_) return false;
+    put(node, key_not_above(item<double>(tree.threshold + from * tree.threshold_step)), end, place_[static_cast<std::size_t>(feature)],
+        tree.missing && item<unsigned char>(tree.missing + from * tree.missing_step));
     open.push_back({right, end + 1, depth + 1});
     open.push_back({left, end, depth + 1});
     end += 2;
   }
-  flat_.push_back(farthest <= kFlat);
-  sure_.push_back(farthest <= kFlat ? farthest : nearest);
+
+  // The first levels once more, for all branches.
+  const int levels = farthest <= kTop ? farthest : kFirst;
+  if (levels) {
+    const std::size_t size = std::size_t{1} << levels;
+    std::vector<i64> places(size);
+    one.keys.assign(size, ~0u);
+    one.starts.assign(size, 0);
+    one.below.assign(size / 2, 0);
+    for (std::size_t k = 1; k < size; ++k) {
+      const i64 at = places[k];
+      const N& node = nodes[static_cast<std::size_t>(at)];
+      const bool leaf = left_of(node) == at;
+      one.keys[k] = node.key;
+      one.starts[k] = static_cast<i32>(feature_of(node) * kTile);
+      if (k < size / 2) {
+        places[2 * k] = left_of(node);
+        places[2 * k + 1] = leaf ? at : left_of(node) + 1;
+      } else {
+        one.below[k - size / 2] = static_cast<u32>(left_of(node)) + 1;
+      }
+    }
+  }
+  const int rest = farthest - levels;
+  one.tree.levels = levels;
+  one.tree.flat = rest <= kFlat;
+  one.tree.sure = one.tree.flat ? rest : std::max(0, static_cast<int>(depths / leaves) - levels);
   return true;
 }
 
-// Some rows take their steps in turns: while one waits for memory, the
-// processor works on the others.
-void Trees::leaves(const float* x, i64 n, i64 m, bool missing, std::size_t tree, i32* found) const {
-  const Node* const nodes = nodes_.data();
-  const i64 root = roots_[tree];
-  const int sure = sure_[tree];
-  const bool flat = flat_[tree] != 0;
-  for (i64 at = 0; at < n; at += kTogether) {
-    const float* rows = x + at * m;
-    const i64 count = std::min(kTogether, n - at);
-    i32 places[kTogether];
-    std::fill_n(places, kTogether, static_cast<i32>(root));
-    i32 moved;
-    if (count == kTogether && !missing) {
-      for (int step = 0; step < sure; ++step) {
-        for (i64 i = 0; i < kTogether; ++i) {
-          const Node& node = nodes[places[i]];
-          places[i] = node.left + (rows[i * m + node.feature] > node.threshold);
-        }
-      }
-      if (!flat) do {
-        moved = 0;
-        for (i64 i = 0; i < kTogether; ++i) {
-          const Node& node = nodes[places[i]];
-          const i32 next = node.left + (rows[i * m + node.feature] > node.threshold);
-          moved |= next ^ places[i];
-          places[i] = next;
-        }
-      } while (moved);
-    } else {
-      do {
-        moved = 0;
-        for (i64 i = 0; i < count; ++i) {
-          const Node& node = nodes[places[i]];
-          const float v = rows[i * m + node.feature];
-          const i32 next = node.left + (v != v ? !node.missing_left : v > node.threshold);
-          moved |= next ^ places[i];
-          places[i] = next;
-        }
-      } while (moved);
+bool Trees::build(const Source& source, One& one) const {
+  if (source.count < 1 || source.count > std::numeric_limits<i32>::max()) return false;
+  const bool narrow = source.count <= kPlaces && static_cast<i64>(used_.size()) <= kFeatures;
+  const bool built = narrow ? build(source, one, one.nodes) : build(source, one, one.wide);
+  one.tree.nodes = narrow ? one.nodes.data() : nullptr;
+  one.tree.wide = narrow ? nullptr : one.wide.data();
+  one.tree.keys = one.keys.data();
+  one.tree.starts = one.starts.data();
+  one.tree.below = one.below.data();
+  return built;
+}
+
+bool Trees::arrange(int threads) {
+  // The features in use get numbers without gaps.
+  std::vector<char> seen;
+  for (const Source& tree : sources_) {
+    for (i64 k = 0; k < tree.count; ++k) {
+      i64 feature = item<i64>(tree.feature + k * tree.feature_step);
+      if (feature < 0) continue;  // a leaf
+      if (feature >= tree.n_features) return false;
+      if (tree.features) feature = tree.features[feature];
+      if (feature < 0) return false;
+      if (feature >= static_cast<i64>(seen.size())) seen.resize(static_cast<std::size_t>(feature + 1));
+      seen[static_cast<std::size_t>(feature)] = 1;
     }
-    std::copy_n(places, count, found + at);
   }
+  columns_ = static_cast<i64>(seen.size());
+  place_.assign(seen.size(), -1);
+  for (std::size_t j = 0; j < seen.size(); ++j)
+    if (seen[j]) {
+      place_[j] = static_cast<i32>(used_.size());
+      used_.push_back(static_cast<i64>(j));
+    }
+  all_.resize(sources_.size());
+  const bool built = share(static_cast<i64>(sources_.size()), 1, threads, [&](i64 lo, i64 hi) {
+    for (i64 k = lo; k < hi; ++k)
+      if (!build(sources_[static_cast<std::size_t>(k)], all_[static_cast<std::size_t>(k)])) return false;
+    return true;
+  });
+  sources_.clear();
+  return built;
 }
 
 template <class T>
-bool Trees::predict(const Loops& loops, const T* x, i64 n, i64 m, Vote vote, int check, double scale, double divisor,
-                    double* out, i64 outputs) const {
+bool Trees::predict(const Loops& loops, const T* x, i64 step, i64 n, i64 m, Vote vote, int check, double scale, double divisor,
+                    u32* keys, double* out, i64 outputs) const {
   const auto& own = [&]() -> const FloatLoops<T>& {
     if constexpr (sizeof(T) == sizeof(float)) return loops.f;
     else return loops.d;
   }();
-  const i64 count = trees(), width = width_;
-  std::vector<float> rows(static_cast<std::size_t>(kRows * m));
-  i32 found[kRows];
-  for (i64 at = 0; at < n; at += kRows, x += kRows * m, out += kRows * outputs) {
-    const i64 size = std::min(kRows, n - at);
-    if (!own.to_float(x, rows.data(), size * m, check)) return false;
-    // Without NaN the shorter loop will do. The second look costs little: the
-    // rows are in the first cache.
-    const bool missing = check != kFinite && !loops.f.to_float(rows.data(), rows.data(), size * m, kFinite);
-    if (vote == Vote::add) std::fill_n(out, size * outputs, 0.0);
-    for (i64 t = 0; t < count; ++t) {
-      leaves(rows.data(), size, m, missing, static_cast<std::size_t>(t), found);
-      const double* const values = values_.data();
-      switch (vote) {
-        case Vote::assign:
-          for (i64 i = 0; i < size; ++i) std::copy_n(values + found[i] * width, width, out + i * width);
-          break;
-        case Vote::add:
-          for (i64 i = 0; i < size; ++i)
-            for (i64 k = 0; k < width; ++k) out[i * width + k] += values[found[i] * width + k];
-          break;
-        case Vote::scaled:
-          for (i64 i = 0; i < size; ++i) {
-            const double share = scale * values[found[i]];
-            out[i * outputs + t % outputs] += share;
-          }
-          break;
-        case Vote::columns:
-          for (i64 i = 0; i < size; ++i) out[i * count + t] = values[found[i]];
-          break;
-      }
-    }
-    if (divisor != 0.0)
-      for (i64 i = 0; i < size * outputs; ++i) out[i] /= divisor;
+  bool missing = false;
+  // Unused features end up in the last column: they still have to be ordinary.
+  i32* const where = reinterpret_cast<i32*>(keys + (used_.size() + 1) * kTile);
+  for (i64 j = 0; j < m; ++j) {
+    const i32 place = j < columns_ ? place_[static_cast<std::size_t>(j)] : -1;
+    where[j] = place < 0 ? static_cast<i32>(used_.size()) : place;
   }
+  if (!own.keys(x, step, n, m, where, check, keys, missing)) return false;
+  if (vote == Vote::add) std::fill_n(out, n * outputs, 0.0);
+  const i64 width = width_, count = trees();
+  alignas(64) i32 found[kTile];
+  for (i64 t = 0; t < count; ++t) {
+    const One& one = all_[static_cast<std::size_t>(t)];
+    loops.descend(one.tree, keys, n, missing, found);
+    const double* const values = one.values.data();
+    switch (vote) {
+      case Vote::assign:
+        for (i64 i = 0; i < n; ++i) std::copy_n(values + found[i] * width, width, out + i * width);
+        break;
+      case Vote::add:
+        if (width == 1) {
+          for (i64 i = 0; i < n; ++i) out[i] += values[found[i]];
+        } else if (width == 2) {
+          for (i64 i = 0; i < n; ++i) {
+            const double* const more = values + 2 * static_cast<i64>(found[i]);
+            out[2 * i] += more[0];
+            out[2 * i + 1] += more[1];
+          }
+        } else {
+          for (i64 i = 0; i < n; ++i)
+            for (i64 k = 0; k < width; ++k) out[i * width + k] += values[found[i] * width + k];
+        }
+        break;
+      case Vote::scaled: {
+        double* const to = out + t % outputs;
+        for (i64 i = 0; i < n; ++i) {
+          const double share = scale * values[found[i]];
+          to[i * outputs] += share;
+        }
+        break;
+      }
+      case Vote::columns:
+        for (i64 i = 0; i < n; ++i) out[i * count + t] = values[found[i]];
+        break;
+    }
+  }
+  if (divisor != 0.0)
+    for (i64 i = 0; i < n * outputs; ++i) out[i] /= divisor;
   return true;
 }
 
-template bool Trees::predict(const Loops&, const float*, i64, i64, Vote, int, double, double, double*, i64) const;
-template bool Trees::predict(const Loops&, const double*, i64, i64, Vote, int, double, double, double*, i64) const;
+template bool Trees::predict(const Loops&, const float*, i64, i64, i64, Vote, int, double, double, u32*, double*, i64) const;
+template bool Trees::predict(const Loops&, const double*, i64, i64, i64, Vote, int, double, double, u32*, double*, i64) const;
 
 }  // namespace turbosk

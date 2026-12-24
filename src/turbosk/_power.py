@@ -11,14 +11,17 @@ from scipy import stats
 from scipy.special import boxcox
 from sklearn.preprocessing import PowerTransformer, StandardScaler
 from sklearn.preprocessing._data import _is_constant_feature
+from turbonum import threads
 
 from . import _core
-from ._calls import pieces
+from ._calls import MIN_ITEMS, pieces
 from ._fit import splits
-from ._kernels import KERNELS, LARGE, _done, share
+from ._kernels import KERNELS, moments, workers
 
 WORK = 16  # the logarithm and the power cost as much as this many items elsewhere
+LEAST = 1 << 10  # items, for a search that goes over them again and again
 EPS = np.finfo(np.float64).eps
+LOG, LOG1P, EXPM1 = np._core.umath.log, np._core.umath.log1p, np._core.umath.expm1  # not what a program put in their place
 _held = threading.local()
 
 
@@ -32,48 +35,46 @@ class Line:
 
     @classmethod
     def of(cls, x):
-        if x.dtype != np.float64 or not np.isfinite(x).all():
-            return None
+        found = _core.power_open(x, LOG1P) if x.dtype == np.float64 else None
+        if found is None:
+            return None  # for values of one sign scipy has another formula for the variance
         self = cls()
-        self.x, positive = np.array(x), x >= 0
-        self.logarithms = np.log1p(np.where(positive, self.x, -self.x))
-        if positive.all() or not positive.any():
-            return None  # scipy has another formula for the variance
-        self.total = np.sum(np.sign(self.x) * np.log1p(np.abs(self.x)))
+        self.x, self.logarithms, self.total = found
         return self
 
     def transform(self, lmbda):
         out = np.empty_like(self.x)
-        known = _known(lmbda) and _core.power_line(self.x, self.logarithms, float(lmbda), np.expm1, out)
+        known = _known(lmbda) and _core.power_line(self.x, self.logarithms, float(lmbda), EXPM1, out)
         return out if known else None
 
     def best(self):
-        """The search of scipy, which asks `likelihood` below."""
+        """The search of scipy, which asks `bounded` below."""
         _held.line = self
         try:
             return stats.yeojohnson_normmax(self.x)
         finally:
             _held.line = None
 
-    def likelihood(self, lmbda):
-        y = self.transform(lmbda)
-        if y is None:
-            return None
-        spread = np.var(y)
-        spread = np.log(spread) if spread >= np.finfo(np.float64).smallest_normal else -np.inf
-        return -len(y) / 2 * spread + (lmbda - 1) * self.total
+    def search(self, low, high, tolerance):
+        found = _core.power_search(self.x, self.logarithms, self.total, low, high, tolerance, EXPM1, LOG)
+        return None if found != found else np.float64(found)
 
 
-def likelihood(original):
-    """yeojohnson_llf, faster while `Line.best` looks for a lambda."""
+def bounded(original):
+    """scipy.optimize.fminbound, in one go for the lambda that `Line.best` looks for."""
 
     @functools.wraps(original)
-    def yeojohnson_llf(lmb, data, **kwargs):
-        line = getattr(_held, "line", None)
-        found = line.likelihood(lmb) if line is not None and data is line.x and not kwargs else None
-        return original(lmb, data, **kwargs) if found is None else found
+    def fminbound(func, x1, x2, args=(), *rest, **kwargs):
+        line, found = getattr(_held, "line", None), None
+        if line is not None and len(args) == 1 and args[0] is line.x and not rest and set(kwargs) == {"xtol"}:
+            _held.line = None
+            try:
+                found = line.search(float(x1), float(x2), float(kwargs["xtol"]))
+            except Exception:
+                pass
+        return original(func, x1, x2, args, *rest, **kwargs) if found is None else found
 
-    return yeojohnson_llf
+    return fminbound
 
 
 def transform(self, X):
@@ -90,10 +91,8 @@ def transform(self, X):
             return None
         center, scale = scaler.mean_.astype(X.dtype), scaler.scale_.astype(X.dtype)
     out = np.empty(X.shape)
-    stream = out.nbytes >= LARGE
-
-    job = lambda lo, hi: _core.power(X[lo:hi], lambdas, center, scale, np.log1p, np.expm1, out[lo:hi], stream)
-    return out if _done(share(job, len(X), WORK * X.size)) else None
+    done = _core.power(X, lambdas, center, scale, LOG1P, EXPM1, out, workers(WORK * X.size))
+    return out if done else None
 
 
 KERNELS[PowerTransformer] = {"transform": transform}
@@ -105,7 +104,7 @@ def power_fit(original):
 
     @functools.wraps(original)
     def _fit(self, X, y=None, force_transform=False):
-        if type(self) is PowerTransformer and splits(self, X):
+        if type(self) is PowerTransformer and splits(self, X, least=LEAST):
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
                 try:
@@ -121,8 +120,11 @@ def power_fit(original):
 
 def _power(self, X, force_transform):
     X = self._check_input(X, in_fit=True, check_positive=True)
-    mean = np.mean(X, axis=0, dtype=np.float64)
-    var = np.var(X, axis=0, dtype=np.float64)
+    known = moments(X)
+    if known is None or (known[1] < len(X)).any():
+        mean, var = np.mean(X, axis=0, dtype=np.float64), np.var(X, axis=0, dtype=np.float64)
+    else:
+        mean, var = known[0] / len(X), known[3] / len(X)
     box_cox = self.method == "box-cox"
     optimize = self._box_cox_optimize if box_cox else self._yeo_johnson_optimize
     transform = boxcox if box_cox else stats.yeojohnson
@@ -140,7 +142,15 @@ def _power(self, X, force_transform):
                     found = None if line is None else line.transform(lambdas[i])
                     X[:, i] = transform(X[:, i], lambdas[i]) if found is None else found
 
-    if pieces(job, X.shape[1]) is None:
+    # One column each. The loops go without the lock of the interpreter, but not
+    # the search of scipy, for Box-Cox and for columns with values of one sign:
+    # there it takes long columns to win anything.
+    head = X[:LEAST]
+    ours = not box_cox and ((head > 0).any(axis=0) & (head < 0).any(axis=0)).all()
+    most = threads() if ours else min(threads(), 8, 1 + 4 * X.size // MIN_ITEMS) if len(X) > 6000 else 1
+    if most == 1:
+        job(0, X.shape[1])
+    elif pieces(job, X.shape[1], most) is None:
         return None
     self.lambdas_ = lambdas
     if self.standardize:

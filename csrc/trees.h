@@ -7,13 +7,6 @@
 
 namespace turbosk {
 
-struct Node {
-  float threshold;  // the largest float that is not above the original
-  i32 feature;
-  i32 left;          // the right child comes next; a leaf points to itself
-  i32 missing_left;  // where NaN goes
-};
-
 enum class Vote {
   assign,  // the values of the only tree
   add,     // all values of each tree, added up
@@ -33,27 +26,41 @@ class Trees {
     const i64* features;   // the columns the tree was given, or null for all
     i64 count, n_features;
   };
-  bool add(const Source&);
+  void add(const Source& source) { sources_.push_back(source); }
+  // Arranges the trees added so far. The sources are of no use afterwards.
+  bool arrange(int threads);
 
   i64 width() const { return width_; }
-  i64 trees() const { return static_cast<i64>(roots_.size()); }
+  i64 trees() const { return static_cast<i64>(all_.size()); }
   i64 columns() const { return columns_; }
 
+  // Up to kTile rows, `step` items apart. `keys` has room for `room(m)` numbers.
   // `out` has a row of `outputs` per row of x. A divisor of 0 stands for no
   // division.
   template <class T>
-  bool predict(const Loops&, const T* x, i64 n, i64 m, Vote, int check, double scale, double divisor,
+  bool predict(const Loops&, const T* x, i64 step, i64 n, i64 m, Vote, int check, double scale, double divisor, u32* keys,
                double* out, i64 outputs) const;
+  std::size_t room(i64 m) const { return static_cast<std::size_t>((static_cast<i64>(used_.size()) + 1) * kTile + m); }
 
  private:
-  void leaves(const float* x, i64 n, i64 m, bool missing, std::size_t tree, i32* found) const;
+  struct One {
+    std::vector<Node> nodes;
+    std::vector<WideNode> wide;
+    std::vector<double> values;
+    std::vector<u32> keys, below;
+    std::vector<i32> starts;
+    Tree tree{};
+    i64 columns = 0;
+  };
+  bool build(const Source&, One&) const;
+  template <class N>
+  bool build(const Source&, One&, std::vector<N>&) const;
 
   i64 width_, columns_ = 0;
-  std::vector<Node> nodes_;
-  std::vector<double> values_;
-  std::vector<i64> roots_;
-  std::vector<int> sure_;  // steps in each tree that need no look at whether they still lead on
-  std::vector<char> flat_;  // whether no way in the tree is longer than that
+  std::vector<Source> sources_;
+  std::vector<One> all_;
+  std::vector<i64> used_;   // the features that occur in the trees
+  std::vector<i32> place_;  // of each feature among them, or -1
 };
 
 }  // namespace turbosk

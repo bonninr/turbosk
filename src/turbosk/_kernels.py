@@ -4,7 +4,8 @@ Each function here takes a fitted estimator and X, and returns the result, or
 None for a case that is scikit-learn's. An exception means the same: the
 original then runs and reports what is wrong itself. The loops do the same
 arithmetic in the same order as scikit-learn, in one pass over X that also
-looks for values it does not accept.
+looks for values it does not accept. They share the rows out over threads of
+their own, without the lock of the interpreter.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from sklearn.ensemble._gb import _init_raw_predictions
 from sklearn.ensemble._iforest import _average_path_length
 from sklearn.impute import SimpleImputer
 from sklearn.naive_bayes import GaussianNB
+from sklearn.neighbors import KDTree, KNeighborsClassifier
 from sklearn.preprocessing import (
     Binarizer,
     KBinsDiscretizer,
@@ -27,6 +29,7 @@ from sklearn.preprocessing import (
     OneHotEncoder,
     OrdinalEncoder,
     PolynomialFeatures,
+    QuantileTransformer,
     RobustScaler,
     SplineTransformer,
     StandardScaler,
@@ -34,28 +37,24 @@ from sklearn.preprocessing import (
 )
 from sklearn.preprocessing._encoders import _align_api_if_sparse
 from sklearn.utils._encode import _unique
-from turbonum import split
+from turbonum import split, threads
 
 from . import _core
-from ._calls import MIN_ITEMS, TREES, first, ours, plain
+from ._calls import MIN_ITEMS, MIN_QUERIES, TREES, first, ours, plain
+from ._rounding import rounds_alike
 
-LARGE = 1 << 23  # bytes of a result that is written past the caches
 ANYTHING, NO_INFINITY, FINITE = 0, 1, 2
 CENTER_DIVIDE, MULTIPLY_ADD, THRESHOLD, FILL = range(4)
 ASSIGN, ADD, SCALED, COLUMNS = range(4)
-BLOCK = 2048  # rows, for steps that numpy does
 NODES = 4  # per row and tree, at most: more are not worth arranging anew
 
 
-def share(job, count, work):
-    """[job(lo, hi) for ranges of count], on threads where that pays."""
-    if work < MIN_ITEMS or split.in_worker() or len(split.bounds(count)) == 1:
-        return [job(0, count)]
-    return split.pieces(job, split.bounds(count))
-
-
-def _done(found) -> bool:
-    return found is not None and all(found)
+def workers(work) -> int:
+    """The threads for a loop that costs as much as `work` simple items: one
+    where the caller is itself one of several."""
+    if work < MIN_ITEMS or split.in_worker():
+        return 1
+    return max(1, min(threads(), int(work) >> 14))
 
 
 def by_kernel(cls, kernel, slower):
@@ -83,10 +82,6 @@ def _always(self, X) -> bool:
     return True
 
 
-def _many_items(self, X) -> bool:
-    return X.size >= MIN_ITEMS
-
-
 def _rows(least):
     return lambda self, X: len(X) >= least
 
@@ -110,9 +105,8 @@ def _each(kind, X, a, b, check):
     if X.dtype.kind != "f" or not a.dtype == b.dtype == X.dtype:
         return None
     out = np.empty(X.shape, X.dtype)
-    stream, a, b = out.nbytes >= LARGE, np.ascontiguousarray(a), np.ascontiguousarray(b)
-    job = lambda lo, hi: _core.each(kind, X[lo:hi], a, b, out[lo:hi], check, stream)
-    return out if _done(share(job, len(X), X.size)) else None
+    done = _core.each(kind, X, np.ascontiguousarray(a), np.ascontiguousarray(b), out, check, workers(X.size))
+    return out if done else None
 
 
 def _scale(X, center, scale):
@@ -159,21 +153,24 @@ def impute(self, X):
     return _each(FILL, X, known, known, NO_INFINITY)
 
 
+@functools.lru_cache(256)
+def _lanes(m, dtype):
+    """How many sums numpy keeps side by side for rows of m items, or None if it
+    adds up in some other way: that depends on its build."""
+    some = np.random.default_rng(0).lognormal(sigma=3, size=(64, m)).astype(dtype)
+    wanted, found = np.einsum("ij,ij->i", some, some), np.empty(len(some), dtype)
+    for lanes in (2, 4):
+        _core.squares(some, lanes, found)
+        if np.array_equal(found, wanted):
+            return lanes
+    return None
+
+
 def normalize(self, X):
     if self.norm != "l2" or X.dtype.kind != "f":
         return None
-    out = np.empty(X.shape, X.dtype)
-    stream = out.nbytes >= LARGE
-
-    def job(lo, hi):
-        for at in range(lo, hi, BLOCK):
-            part = np.ascontiguousarray(X[at : min(at + BLOCK, hi)])
-            # The sums are numpy's: their order depends on the processor.
-            if not _core.normalize(part, np.einsum("ij,ij->i", part, part), out[at : at + len(part)], stream):
-                return False
-        return True
-
-    return out if _done(share(job, len(X), X.size)) else None
+    lanes, out = _lanes(X.shape[1], X.dtype), np.empty(X.shape, X.dtype)
+    return out if lanes and _core.normalize(X, lanes, out, workers(X.size)) else None
 
 
 def _runs(m, degree, interaction_only, column):
@@ -204,9 +201,7 @@ def polynomial(self, X):
     if width != self._n_out_full:
         return None
     out = np.empty((len(X), width), X.dtype)
-    stream = out.nbytes >= LARGE
-    job = lambda lo, hi: _core.products(X[lo:hi], runs, bool(self.include_bias), out[lo:hi], stream)
-    return out if _done(share(job, len(X), out.size)) else None
+    return out if _core.products(X, runs, bool(self.include_bias), out, workers(out.size)) else None
 
 
 def spline(self, X):
@@ -225,29 +220,43 @@ def spline(self, X):
         below[j, :degree] = s(s.t[degree])[:degree]
         above[j, -degree:] = s(s.t[-degree - 1])[-degree:]
     out = np.empty((len(X), len(splines) * width))
-    stream = out.nbytes >= LARGE
-    job = lambda lo, hi: _core.splines(X[lo:hi], knots, degree, below, above, out[lo:hi], stream)
-    return out if _done(share(job, len(X), out.size)) else None
+    return out if _core.splines(X, knots, degree, below, above, out, workers(out.size)) else None
+
+
+def _to_uniform(self, X, inverse):
+    known = self.quantiles_
+    if self.output_distribution != "uniform" or X.dtype != np.float64 or known.dtype != X.dtype or self.references_.dtype != X.dtype:
+        return None
+    if len(known) < 2 or known.shape[1] != X.shape[1] or len(self.references_) != len(known):
+        return None
+    out = np.empty(X.shape)
+    done = _core.quantiles(X, known, np.ascontiguousarray(self.references_), inverse, out, workers(4 * X.size))
+    return out if done else None
+
+
+def to_uniform(self, X):
+    """QuantileTransformer.transform."""
+    return _to_uniform(self, X, False)
+
+
+def from_uniform(self, X):
+    """QuantileTransformer.inverse_transform."""
+    return _to_uniform(self, X, True)
 
 
 # ---- Categories ------------------------------------------------------------------
 
 
-def _sparse(X, width, dtype, job):
-    """The sparse matrix with a one in places[lo * m : hi * m] for the rows
-    from lo to hi, where job(lo, hi, part of places, stream) writes them."""
+def _sparse(X, width, dtype, write):
+    """The sparse matrix with a one in each of the places that write(places)
+    finds, a row of X after the other."""
     n, m = X.shape
-    places, data = np.empty(X.size, np.int32), np.empty(X.size, dtype)
-    stream = places.nbytes >= LARGE
-
-    def both(lo, hi):
-        if not job(lo, hi, places[lo * m : hi * m], stream):
-            return False
-        _core.ones(data[lo * m : hi * m], stream)
-        return True
-
-    if X.size >= 1 << 31 or not _done(share(both, n, X.size)):
+    if X.size >= 1 << 31:
         return None
+    places, data = np.empty(X.size, np.int32), np.empty(X.size, dtype)
+    if not write(places):
+        return None
+    _core.ones(data, workers(X.size))
     indptr = np.arange(0, X.size + 1, m, dtype=np.int32)
     return _align_api_if_sparse(sparse.csr_array((data, places, indptr), shape=(n, width)))
 
@@ -258,15 +267,14 @@ def discretize(self, X):
     edges = [np.ascontiguousarray(e[1:-1]) for e in self.bin_edges_]
     if self.encode == "ordinal":
         out = np.empty(X.shape, X.dtype)
-        stream = out.nbytes >= LARGE
-        return out if _done(share(lambda lo, hi: _core.bins(X[lo:hi], edges, None, out[lo:hi], stream), len(X), X.size)) else None
+        return out if _core.bins(X, edges, None, out, workers(2 * X.size)) else None
     encoder = self._encoder
     if encoder._drop_idx_after_grouping is not None or encoder._infrequent_enabled or not encoder.sparse_output:
         return None
     if [len(c) for c in encoder.categories_] != [len(e) + 1 for e in edges]:
         return None
     begin = np.cumsum([0, *encoder._n_features_outs]).astype(np.int32)
-    return _sparse(X, int(begin[-1]), X.dtype, lambda lo, hi, places, stream: _core.bins(X[lo:hi], edges, begin[:-1], places, stream))
+    return _sparse(X, int(begin[-1]), X.dtype, lambda places: _core.bins(X, edges, begin[:-1], places, workers(2 * X.size)))
 
 
 def _numbers(categories, dtype) -> bool:
@@ -279,8 +287,17 @@ def probe(categories):
     return np.stack([np.concatenate([c, np.full(rows - len(c), c[0], c.dtype)]) for c in categories], axis=1)
 
 
-def _worth(X, categories) -> bool:
-    return X.size >= MIN_ITEMS and max(map(len, categories)) * len(categories) * 8 <= X.size
+def _worth(X, categories, direct=True) -> bool:
+    """Whether to look values up. Tables that are not made `direct` take
+    scikit-learn, and each category is a row for it."""
+    items = max(map(len, categories)) * len(categories)
+    return items <= max(X.size, 1 << 13) if direct else X.size >= max(MIN_ITEMS, 8 * items)
+
+
+def _plain_categories(self) -> bool:
+    """Whether each category stands for itself: none dropped or joined."""
+    whole = getattr(self, "_drop_idx_after_grouping", None) is None and not self._infrequent_enabled
+    return whole and np.dtype(self.dtype) == np.float64
 
 
 def one_hot(original):
@@ -288,123 +305,160 @@ def one_hot(original):
         cats, m = self.categories_, X.shape[1]
         if self._drop_idx_after_grouping is not None or not self.sparse_output:
             return None
-        if not _numbers(cats, X.dtype) or not _worth(X, cats):
+        counts = [len(c) for c in cats]
+        direct = _plain_categories(self) and self._n_features_outs == counts
+        if not _worth(X, cats, direct) or not _numbers(cats, X.dtype):
             return None
-        known = probe(cats)
-        small = original(self, known)
-        if small.nnz != known.size or small.indices.dtype != np.int32:
-            return None
-        tables = np.zeros((m, len(known) + 1), np.int32)
-        tables[:, 1:] = small.indices.reshape(known.shape).T
+        if direct:
+            begin = np.cumsum([0, *counts], dtype=np.int32)
+            tables, dtype = np.arange(-1, max(counts), dtype=np.int32) + begin[:-1, None], np.dtype(np.float64)
+        else:
+            known = probe(cats)
+            small = original(self, known)
+            if small.nnz != known.size or small.indices.dtype != np.int32:
+                return None
+            tables, begin, dtype = np.zeros((m, len(known) + 1), np.int32), small.shape, small.data.dtype
+            tables[:, 1:] = small.indices.reshape(known.shape).T
         encoder = _core.Encoder([np.ascontiguousarray(c) for c in cats])
-        found = lambda lo, hi, places, stream: not encoder.places(X[lo:hi], tables, places, stream)
-        return _sparse(X, small.shape[1], small.data.dtype, found)
+        return _sparse(X, int(begin[-1]), dtype, lambda places: not encoder.places(X, tables, places, workers(2 * X.size)))
 
     return transform
 
 
-def _values(X, cats, tables, unknown_is_fine, known=None):
-    """tables[j, code + 1] for the categories of X, in Fortran order."""
+def _values(X, cats, tables, unknown_is_fine):
+    """tables[j, code + 1] for the categories of X, in Fortran order, and
+    whether some were unknown; or None."""
     out = np.empty(X.shape, tables.dtype, order="F")
-    encoder, stream = _core.Encoder([np.ascontiguousarray(c) for c in cats]), out.nbytes >= LARGE
-
-    def job(lo, hi):
-        return encoder.values(X[lo:hi], tables, out[lo:hi], None if known is None else known[lo:hi], stream)
-
-    found = share(job, len(X), X.size)
-    if found is None or max(found) > (1 if unknown_is_fine else 0):
-        return None
-    return out
+    encoder = _core.Encoder([np.ascontiguousarray(c) for c in cats])
+    state = encoder.values(X, tables, out, None, workers(2 * X.size))
+    return None if state > (1 if unknown_is_fine else 0) else (out, bool(state))
 
 
-def _encoded(self, X, original, unknown, unknown_is_fine):
-    cats = self.categories_
-    if not _numbers(cats, X.dtype) or not _worth(X, cats):
-        return None
-    known = probe(cats)
-    small = original(self, known)
-    if small.dtype != np.float64 or small.shape != known.shape:
-        return None
-    tables = np.empty((X.shape[1], len(known) + 1))
-    tables[:, 0], tables[:, 1:] = unknown, small.T
-    return _values(X, cats, tables, unknown_is_fine)
+def _tables(cats, unknown):
+    """What `_values` looks up, with a row per column and still to be filled in."""
+    tables = np.empty((len(cats), max(map(len, cats)) + 1))
+    tables[:, 0] = unknown
+    return tables
 
 
 def ordinal(original):
     def transform(self, X):
-        coded = self.handle_unknown == "use_encoded_value"
-        return _encoded(self, X, original, self.unknown_value if coded else 0, coded)
-
-    return transform
-
-
-def target(original):
-    def transform(self, X):
-        if self.target_type_ == "multiclass":
+        cats, coded = self.categories_, self.handle_unknown == "use_encoded_value"
+        direct = _plain_categories(self)
+        if not _worth(X, cats, direct) or not _numbers(cats, X.dtype):
             return None
-        return _encoded(self, X, original, self.target_mean_, True)
+        tables = _tables(cats, self.unknown_value if coded else 0)
+        if direct:
+            tables[:, 1:] = np.arange(tables.shape[1] - 1)
+            for j, gap in self._missing_indices.items():
+                tables[j, gap + 1] = self.encoded_missing_value
+        else:
+            known = probe(cats)
+            small = original(self, known)
+            if small.dtype != np.float64 or small.shape != known.shape:
+                return None
+            tables[:, 1:] = small.T
+        found = _values(X, cats, tables, coded)
+        return found and found[0]
 
     return transform
+
+
+def target(self, X):
+    cats, means = self.categories_, self.encodings_
+    if self.target_type_ == "multiclass" or self._infrequent_enabled or not _worth(X, cats) or not _numbers(cats, X.dtype):
+        return None
+    if [len(own) for own in means] != [len(own) for own in cats]:
+        return None
+    tables = _tables(cats, self.target_mean_)
+    for row, own in zip(tables, means):
+        row[1 : len(own) + 1] = own
+    found = _values(X, cats, tables, True)
+    return found and found[0]
+
+
+UNKNOWN = 255  # among codes of one byte
 
 
 def codes(self, X):
-    """What _BaseEncoder._transform gives TargetEncoder: codes, and which of
-    the values are known."""
+    """The codes of TargetEncoder in one byte each, and which are known."""
     cats = self.categories_
-    if self._infrequent_enabled or not _numbers(cats, X.dtype) or not _worth(X, cats):
+    if self._infrequent_enabled or max(map(len, cats)) >= UNKNOWN or not _worth(X, cats) or not _numbers(cats, X.dtype):
         return None
-    tables = np.tile(np.arange(-1, max(map(len, cats)), dtype=np.int64), (len(cats), 1))
-    known = np.empty(X.shape, bool, order="F")
-    found = _values(X, cats, tables, True, known)
-    return None if found is None else (found, known)
+    row = np.arange(-1, max(map(len, cats))).astype(np.uint8)  # -1 becomes UNKNOWN
+    found = _values(X, cats, np.tile(row, (len(cats), 1)), True)
+    if found is None:
+        return None
+    out, gaps = found
+    return out, out != UNKNOWN if gaps else np.broadcast_to(np.True_, out.shape)
+
+
+def words(self, X):
+    """The codes of an encoder for a table of fixed-width text where all are known."""
+    cats = self.categories_
+    if self._infrequent_enabled or not X.dtype.isnative or any(c.dtype.kind != "U" for c in cats):
+        return None
+    out = np.empty(X.shape, np.int64, order="F")
+    known = _core.text_codes([_core.Words(own) for own in cats], X, out, workers(8 * X.size))
+    return (out, np.ones(X.shape, bool, order="F")) if known else None
 
 
 def encode(values, uniques, return_diff):
     """The codes of a long line of numbers or fixed-width text."""
     out = np.empty(len(values), np.int64)
     if values.dtype.kind == "U":
-        words = _core.Words(uniques)
-        found = share(lambda lo, hi: not words.codes(values[lo:hi], out[lo:hi]), len(values), len(values))
+        gaps = not _core.text_codes([_core.Words(uniques)], values[:, None], out[:, None], workers(8 * len(values)))
     else:
         if uniques.dtype != values.dtype:
             return None
         encoder = _core.Encoder([np.ascontiguousarray(uniques)])
         table = np.arange(-1, len(uniques), dtype=np.int64)[None]
-        stream = out.nbytes >= LARGE
-        found = share(lambda lo, hi: encoder.values(values[lo:hi], table, out[lo:hi], None, stream), len(values), len(values))
-    if found is None:
-        return None
-    return (out, _unique(values[out == -1] if any(found) else values[:0])) if return_diff else out
+        gaps = encoder.values(values, table, out, None, workers(len(values)))
+    return (out, _unique(values[out == -1] if gaps else values[:0])) if return_diff else out
+
+
+def moments(X, spread=True):
+    """Of each column of X without NaN: the sum, how many values, and with
+    `spread` the sums of their distances from the mean and of the squares of
+    these, in the order of numpy; or None."""
+    solid = type(X) is np.ndarray and X.ndim == 2 and X.dtype == np.float64 and X.flags.c_contiguous and _readable(X)
+    found = _core.moments(X, spread, workers(4 * X.size)) if solid and X.shape[1] > 1 else None
+    return found if found is not None and found[1].all() else None
+
+
+def first_moments(original):
+    """_incremental_mean_and_var where nothing went before, as in a fit."""
+
+    @functools.wraps(original)
+    def _incremental_mean_and_var(X, last_mean, last_variance, last_sample_count, sample_weight=None):
+        found, spread = None, last_variance is not None
+        new = type(last_mean) is float and last_mean == 0 and (not spread or (type(last_variance) is float and last_variance == 0))
+        if new and sample_weight is None and type(last_sample_count) is np.ndarray and not last_sample_count.any() and ours():
+            try:
+                found = moments(X, spread)
+            except Exception:
+                pass
+        if found is None or last_sample_count.shape != X.shape[1:]:
+            return original(X, last_mean, last_variance, last_sample_count, sample_weight)
+        sums, count, off, squares = found
+        return sums / count, (squares - off**2 / count) / count if spread else None, count
+
+    return _incremental_mean_and_var
 
 
 def count_values(X):
     """[(different values, how often)] of the columns of X, or None."""
     if X.dtype.type not in (np.float64, np.float32, np.int64, np.int32) or not X.dtype.isnative or not X.flags.aligned:
         return None
-    found = share(lambda lo, hi: _core.count_values(X[lo:hi]), len(X), X.size)
-    if found is None or any(part is None for part in found):
-        return None
-    if len(found) == 1:
-        return found[0]
-    joined = []
-    for parts in zip(*found):
-        values, at = np.unique(np.concatenate([v for v, _ in parts]), return_inverse=True)
-        counts = np.zeros(len(values), np.int64)
-        np.add.at(counts, at, np.concatenate([c for _, c in parts]))
-        joined.append((values, counts))
-    return joined
+    # Each thread has a table of its own for each column, to be joined later.
+    return _core.count_values(X, min(workers(2 * X.size), max(1, X.size >> 16)))
 
 
 def confusion(y, z, labels):
     """How often each label is in y, in z, and in both at the same place."""
-    encoder = _core.Encoder([np.ascontiguousarray(labels)])
-
-    def job(lo, hi):
-        part = np.empty((3, len(labels)), np.int64)
-        return None if encoder.agreement(y[lo:hi], z[lo:hi], part) else part
-
-    found = share(job, len(y), len(y))
-    return None if found is None or any(part is None for part in found) else sum(found[1:], found[0])
+    found = np.empty((3, len(labels)), np.int64)
+    unknown = _core.Encoder([np.ascontiguousarray(labels)]).agreement(y, z, found, workers(2 * len(y)))
+    return None if unknown else found
 
 
 # ---- Trees -----------------------------------------------------------------------
@@ -412,41 +466,38 @@ def confusion(y, z, labels):
 
 def arrange(estimators, rows, width=1, features=None, values=None):
     """The trees of some estimators in one piece of memory, or None."""
-    trees, held = _core.Trees(width), [e.tree_ for e in estimators]
-    if sum(t.node_count for t in held) > NODES * rows * len(held):
+    held, members = [e.tree_ for e in estimators], []
+    nodes = sum(t.node_count for t in held)
+    if nodes > NODES * rows * len(held):
         return None
     for k, (e, t) in enumerate(zip(estimators, held)):
         if type(e) not in TREES or e.is_categorical_ is not None or t.n_outputs != 1:
             return None
         own = t.value.reshape(t.node_count, -1) if values is None else values[k].reshape(-1, 1)
         chosen = None if features is None else np.ascontiguousarray(features[k], np.int64)
-        if own.shape[1] != width:
-            return None
         arrays = t.children_left, t.children_right, t.feature, t.threshold, t.missing_go_to_left
-        if not trees.add(*arrays, np.ascontiguousarray(own), chosen, t.n_features):
-            return None
-    return trees
+        members.append((*arrays, np.ascontiguousarray(own), chosen, t.n_features))
+    return _core.Forest(width, members, workers(16 * nodes))
 
 
-def _votes(trees, X, vote, check, outputs, count, finish=None, divisor=0.0):
-    """The result of the trees for X. `finish` turns that of some rows into
-    what is returned for them."""
-    out = np.empty((len(X), outputs)) if finish is None else None
+def votes(trees, X, vote, check, outputs, count, divisor=0.0, scale=1.0, begin=None):
+    """The result of `count` trees for X."""
+    out = np.empty((len(X), outputs))
+    return out if trees.predict(X, vote, check, scale, divisor, begin, out, workers(X.size * count)) else None
 
-    def job(lo, hi):
-        part = np.empty((hi - lo, outputs)) if finish else out[lo:hi]
-        if not trees.predict(X[lo:hi], vote, check, 1.0, divisor, part):
-            return None
-        return finish(part) if finish else True
 
-    found = share(job, len(X), X.size * count)
-    if found is None or any(part is None for part in found):
+def _in_line(classes):
+    """The labels as whole numbers of 8 bytes, to copy, or None."""
+    fits = type(classes) is np.ndarray and classes.dtype in (np.int64, np.float64) and classes.dtype.isnative
+    return np.ascontiguousarray(classes).view(np.int64) if fits and classes.ndim == 1 else None
+
+
+def _labels(self, X, write):
+    """The classes that write(names, out) finds."""
+    names, out = _in_line(self.classes_), np.empty(len(X), np.int64)
+    if not write(names, out):
         return None
-    return out if finish is None else np.concatenate(found)
-
-
-def _labels(self):
-    return lambda votes: self.classes_.take(np.argmax(votes, axis=1), axis=0)
+    return self.classes_.take(out, axis=0) if names is None else out.view(self.classes_.dtype)
 
 
 def _first_column(kernel):
@@ -467,9 +518,11 @@ def forest(classes, labels=False, bagged=False):
         members = self.estimators_
         if classes and any(len(e.classes_) != width for e in members):
             return None
-        trees = arrange(members, len(X), width, self.estimators_features_ if bagged else None)
-        finish = _labels(self) if labels else None
-        return trees and _votes(trees, X, ADD, NO_INFINITY, width, len(members), finish, float(len(members)))
+        trees, count = arrange(members, len(X), width, self.estimators_features_ if bagged else None), len(members)
+        if trees is None or not labels:
+            return trees and votes(trees, X, ADD, NO_INFINITY, width, count, float(count))
+        threads = workers(X.size * count)
+        return _labels(self, X, lambda names, out: trees.labels(X, ADD, NO_INFINITY, float(count), names, out, threads))
 
     return predict
 
@@ -478,61 +531,55 @@ def _probabilities(self, X):
     if self.n_outputs_ != 1:
         return None
     trees = arrange([self], len(X), self.n_classes_)
-    return trees and _votes(trees, X, ASSIGN, NO_INFINITY, self.n_classes_, 1)
+    return trees and votes(trees, X, ASSIGN, NO_INFINITY, self.n_classes_, 1)
 
 
 def _tree_labels(self, X):
-    if self.n_outputs_ != 1:
+    trees = arrange([self], len(X), self.n_classes_) if self.n_outputs_ == 1 else None
+    if trees is None:
         return None
-    trees = arrange([self], len(X), self.n_classes_)
-    return trees and _votes(trees, X, ASSIGN, NO_INFINITY, self.n_classes_, 1, _labels(self))
+    return _labels(self, X, lambda names, out: trees.labels(X, ASSIGN, NO_INFINITY, 0.0, names, out, workers(X.size)))
 
 
 def _tree_values(self, X):
     trees = arrange([self], len(X)) if self.n_outputs_ == 1 else None
-    return trees and _votes(trees, X, ASSIGN, NO_INFINITY, 1, 1)
+    return trees and votes(trees, X, ASSIGN, NO_INFINITY, 1, 1)
 
 
 def boosted(self, X):
-    """GradientBoostingRegressor.predict."""
+    """GradientBoostingRegressor.predict, as a column."""
     zero, members = self.init_ == "zero" if isinstance(self.init_, str) else False, self.estimators_.ravel()
     if not zero and type(self.init_) is not DummyRegressor:
         return None
+    # The start is the same for all rows: the model does not look at them.
+    begin = 0.0 if zero else float(_init_raw_predictions(X[:1], self.init_, self._loss, False)[0, 0])
     trees = arrange(members, len(X))
-    if trees is None:
-        return None
-    out = np.empty((len(X), 1))
+    return trees and votes(trees, X, SCALED, FINITE, 1, len(members), 0.0, float(self.learning_rate), begin)
 
-    def job(lo, hi):
-        # The start is the same for all rows: the model does not look at them.
-        out[lo:hi] = 0.0 if zero else _init_raw_predictions(X[lo:hi], self.init_, self._loss, False)
-        return trees.predict(X[lo:hi], SCALED, FINITE, float(self.learning_rate), 0.0, out[lo:hi])
 
-    return out[:, 0] if _done(share(job, len(X), X.size * len(members))) else None
+def _by_weight(guesses, weights):
+    """AdaBoostRegressor._get_median_predict"""
+    rows, order = np.arange(len(guesses)), np.argsort(guesses, axis=1)
+    total = np.cumsum(weights[order], axis=1)
+    middle = (total >= 0.5 * total[:, -1][:, np.newaxis]).argmax(axis=1)
+    return guesses[rows, order[rows, middle]]
 
 
 def weighted_median(self, X):
     """AdaBoostRegressor.predict."""
-    members = self.estimators_
-    trees, weights = arrange(members, len(X)), self.estimator_weights_
+    members, out = self.estimators_, np.empty(len(X))
+    trees, weights = arrange(members, len(X)), np.ascontiguousarray(self.estimator_weights_[: len(members)])
     if trees is None:
         return None
-
-    def job(lo, hi):
-        found, held = np.empty(hi - lo), np.empty((BLOCK, len(members)))
-        for at in range(lo, hi, BLOCK):
-            part = X[at : min(at + BLOCK, hi)]
-            guesses, rows = held[: len(part)], np.arange(len(part))
-            if not trees.predict(part, COLUMNS, FINITE, 1.0, 0.0, guesses):
-                return None
-            order = np.argsort(guesses, axis=1)
-            total = np.cumsum(weights[order], axis=1)
-            middle = (total >= 0.5 * total[:, -1][:, np.newaxis]).argmax(axis=1)
-            found[at - lo : at - lo + len(part)] = guesses[rows, order[rows, middle]]
-        return found
-
-    found = share(job, len(X), X.size * len(members))
-    return None if found is None or any(part is None for part in found) else np.concatenate(found)
+    open_ = trees.medians(X, weights, FINITE, out, workers(X.size * len(members)))
+    if open_ is None:
+        return None
+    if len(open_):  # equal guesses: their order, which is up to numpy, could matter
+        guesses = votes(trees, X[open_], COLUMNS, FINITE, len(members), len(members))
+        if guesses is None:
+            return None
+        out[open_] = _by_weight(guesses, weights)
+    return out
 
 
 def isolation(self, X):
@@ -542,14 +589,12 @@ def isolation(self, X):
     members, paths = self.estimators_, zip(self._decision_path_lengths, self._average_path_length_per_tree)
     values = [np.asarray(steps + rest - 1.0, np.float64) for steps, rest in paths]
     features = None if self._max_features == X.shape[1] else self.estimators_features_
-    trees = arrange(members, len(X), 1, features, values)
-    least = len(members) * _average_path_length([self._max_samples])
-
-    def finish(depths):
-        depths = depths[:, 0]
-        return -(2 ** (-np.divide(depths, least, out=np.ones_like(depths), where=least != 0)))
-
-    return trees and _votes(trees, X, ADD, ANYTHING, 1, len(members), finish)
+    least = float((len(members) * _average_path_length([self._max_samples]))[0])
+    trees = arrange(members, len(X), 1, features, values) if least else None
+    if trees is None:
+        return None
+    out = np.empty(len(X))
+    return out if trees.scores(X, least, POWER, out, workers(X.size * len(members))) else None
 
 
 def raw_predict(original):
@@ -563,22 +608,28 @@ def raw_predict(original):
             return original(self, X)
         start = self._raw_predict_init(X)
         out = np.array(start, np.float64, order="C")
-        if not trees.predict(X, SCALED, FINITE, float(self.learning_rate), 0.0, out):
+        if not trees.predict(X, SCALED, FINITE, float(self.learning_rate), 0.0, None, out, workers(X.size)):
             return original(self, X)
         return out if start.flags.c_contiguous else np.asfortranarray(out)
 
     return _raw_predict
 
 
-def arranged(estimator, X):
+def arranged(estimator, X, **_):
     """The attribute that raw_predict looks for."""
-    if type(estimator) is not ensemble.GradientBoostingClassifier:
+    if type(estimator) is not ensemble.GradientBoostingClassifier or not rounds_alike("boosting"):
         return {}
     try:
         trees = arrange(estimator.estimators_.ravel(), len(X))
     except Exception:
         trees = None
     return {} if trees is None else {"_arranged": trees}
+
+
+def _likelihoods(self, X, classes, out):
+    start = np.array([-0.5 * np.sum(np.log(2.0 * np.pi * self.var_[i, :])) for i in range(len(self.classes_))])
+    prior = np.array([np.log(p) for p in self.class_prior_])
+    return _core.likelihoods(X, self.theta_, self.var_, start, prior, classes, out, workers(2 * X.size * len(start)))
 
 
 def likelihood(original):
@@ -588,10 +639,8 @@ def likelihood(original):
     def _joint_log_likelihood(self, X):
         if split.in_worker() and type(self) is GaussianNB and type(X) is np.ndarray and X.ndim == 2 and _readable(X):
             try:
-                start = np.array([-0.5 * np.sum(np.log(2.0 * np.pi * self.var_[i, :])) for i in range(len(self.classes_))])
-                prior = np.array([np.log(p) for p in self.class_prior_])
-                out = np.empty((len(start), len(X)))
-                if _core.likelihoods(X, self.theta_, self.var_, start, prior, out):
+                out = np.empty((len(self.classes_), len(X)))
+                if _likelihoods(self, X, None, out):
                     return out.T
             except Exception:
                 pass  # scikit-learn has its own words for it
@@ -599,6 +648,101 @@ def likelihood(original):
 
     return _joint_log_likelihood
 
+
+def most_likely(self, X):
+    """GaussianNB.predict."""
+    if X.dtype != np.float64:
+        return None
+    return _labels(self, X, lambda names, out: _likelihoods(self, X, names, out))
+
+
+# ---- Neighbours ------------------------------------------------------------------
+
+
+def points(self, X, k):
+    """The points of a fitted KD tree, read anew: the arrays of the tree are
+    within reach of the program. None where the search is not ours."""
+    if self._fit_method != "kd_tree" or self.effective_metric_ != "euclidean" or type(self._tree) is not KDTree:
+        return None
+    if type(X) is not np.ndarray or X.dtype != np.float64 or not _readable(X) or not 0 < k <= MOST_NEAR:
+        return None
+    data, order, nodes, bounds = self._tree.get_arrays()
+    if data.dtype != np.float64 or X.shape[1] != data.shape[1] or k > len(data) or len(data) > 64 * len(X):
+        return None
+    parts = [np.ascontiguousarray(nodes[name], np.int64) for name in ("idx_start", "idx_end", "is_leaf")]
+    return _core.Points(data, order, *parts, bounds)
+
+
+class Found:
+    """In place of the tree of an estimator: what is nearest to the rows of X,
+    looked up. The tree itself answers for others."""
+
+    def __init__(self, tree, X, distances, places):
+        self.tree, self.X, self.distances, self.places = tree, X, distances, places
+
+    def query(self, X, k, return_distance=True):
+        whole = self.X
+        at, rest = divmod(X.ctypes.data - whole.ctypes.data, whole.strides[0])
+        alike = type(X) is np.ndarray and X.dtype == whole.dtype and X.strides == whole.strides and X.shape[1:] == whole.shape[1:]
+        if rest or at < 0 or at + len(X) > len(whole) or not alike or k != self.places.shape[1]:
+            return self.tree.query(X, k, return_distance)
+        places = self.places[at : at + len(X)]
+        return (self.distances[at : at + len(X)], places) if return_distance else places
+
+
+def nearest(estimator, X, n_neighbors=None, **_):
+    """The attributes for the threads that go on from the nearest points."""
+    try:
+        k = estimator.n_neighbors if n_neighbors is None else n_neighbors
+        near = points(estimator, X, k) if rounds_alike("distances") else None
+        if near is None:
+            return {}
+        places, distances = np.empty((len(X), k), np.int64), np.empty((len(X), k))
+        open_ = near.nearest(X, k, places, distances, None, None, workers(NEAR * X.size))
+        if open_ is None:
+            return {}
+        if len(open_):  # equal distances: the order is that of the search
+            distances[open_], places[open_] = estimator._tree.query(np.ascontiguousarray(X[open_]), k)
+        return {"_tree": Found(estimator._tree, X, distances, places)}
+    except Exception:
+        return {}
+
+
+def nearest_labels(original):
+    """KNeighborsClassifier.predict where each neighbour counts the same."""
+
+    def predict(self, X):
+        k = self.n_neighbors
+        if self.weights != "uniform" or self.outputs_2d_ or self._y.dtype != np.int64 or self._y.ndim != 1:
+            return None
+        near = points(self, X, k) if rounds_alike("distances") else None
+        if near is None:
+            return None
+        out = np.empty(len(X), np.int64)
+        open_ = near.nearest(X, k, None, None, np.ascontiguousarray(self._y), out, workers(NEAR * X.size))
+        if open_ is None:
+            return None
+        found = self.classes_.take(out)
+        if len(open_):
+            found[open_] = original(self, np.ascontiguousarray(X[open_]))
+        return found
+
+    return predict
+
+
+def _checked(name, kernel):
+    """`kernel` where it rounds as the compiled code that it stands in for."""
+
+    @functools.wraps(kernel)
+    def found(self, X):
+        return kernel(self, X) if rounds_alike(name) else None
+
+    return found
+
+
+MOST_NEAR = 64
+NEAR = 64  # the work for a query, in items per number
+POWER = np._core.umath.power  # not one that a program put in its place
 
 KERNELS = {
     StandardScaler: {"transform": standard},
@@ -609,8 +753,14 @@ KERNELS = {
     Normalizer: {"transform": normalize},
     SimpleImputer: {"transform": impute},
     PolynomialFeatures: {"transform": polynomial},
-    SplineTransformer: {"transform": spline},
+    SplineTransformer: {"transform": _checked("splines", spline)},
     KBinsDiscretizer: {"transform": discretize},
+    QuantileTransformer: {
+        "transform": _checked("interpolation", to_uniform),
+        "inverse_transform": _checked("interpolation", from_uniform),
+    },
+    TargetEncoder: {"transform": target},
+    GaussianNB: {"predict": most_likely},
     tree.DecisionTreeRegressor: {"predict": _first_column(_tree_values)},
     tree.ExtraTreeRegressor: {"predict": _first_column(_tree_values)},
     tree.DecisionTreeClassifier: {"predict": _tree_labels, "predict_proba": _probabilities},
@@ -621,18 +771,20 @@ KERNELS = {
     ensemble.ExtraTreesClassifier: {"predict": forest(True, True), "predict_proba": forest(True)},
     ensemble.BaggingRegressor: {"predict": _first_column(forest(False, bagged=True))},
     ensemble.BaggingClassifier: {"predict": forest(True, True, True), "predict_proba": forest(True, bagged=True)},
-    ensemble.GradientBoostingRegressor: {"predict": boosted},
+    ensemble.GradientBoostingRegressor: {"predict": _first_column(_checked("boosting", boosted))},
     ensemble.AdaBoostRegressor: {"predict": weighted_median},
     ensemble.IsolationForest: {"score_samples": isolation},
 }
-# These ask scikit-learn what it makes of each category.
-ENCODERS = {OneHotEncoder: one_hot, OrdinalEncoder: ordinal, TargetEncoder: target}
-# From where on it pays to arrange the trees or to look at the categories.
+# These may have to ask scikit-learn what it makes of each category.
+ENCODERS = {OneHotEncoder: one_hot, OrdinalEncoder: ordinal}
+# Those that need the original for some of the rows, by method.
+MAKERS = {**{(cls, "transform"): make for cls, make in ENCODERS.items()}, (KNeighborsClassifier, "predict"): nearest_labels}
+# From where on it pays to arrange the trees.
 PAYS = {
-    **dict.fromkeys(ENCODERS, _many_items),
     **dict.fromkeys(TREES, _few_nodes),
     **dict.fromkeys((ensemble.RandomForestRegressor, ensemble.ExtraTreesRegressor, ensemble.BaggingRegressor), _rows(64)),
     **dict.fromkeys((ensemble.RandomForestClassifier, ensemble.ExtraTreesClassifier, ensemble.BaggingClassifier), _rows(64)),
     **dict.fromkeys((ensemble.AdaBoostRegressor, ensemble.IsolationForest), _rows(64)),
+    KNeighborsClassifier: _rows(MIN_QUERIES),
     ensemble.GradientBoostingRegressor: _rows(1000),  # where a tree costs least
 }

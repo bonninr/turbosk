@@ -19,23 +19,31 @@ namespace turbosk {
 // where the result is larger than the caches.
 template <class T>
 class Out {
+  static constexpr std::size_t kLine = 64;
+
  public:
   Out() = default;
   Out(T* to, std::size_t most, bool stream) { open(to, most, stream); }
 
-  // `most` is the largest number of items taken at once.
-  void open(T* to, std::size_t most, bool stream) {
+  // `most` is the largest number of items taken at once. `room` has as many
+  // bytes as `size` says, from the start of a cache line on.
+  static constexpr std::size_t size(std::size_t most) { return (most * sizeof(T) + 3 * kLine - 1) / kLine * kLine; }
+  void open(T* to, std::size_t most, bool stream, char* room = nullptr) {
     to_ = reinterpret_cast<char*>(to);
 #ifdef TURBOSK_STREAM
     if (!stream) return;
     held_ = reinterpret_cast<std::uintptr_t>(to) % kLine;
     skip_ = held_;
     to_ -= held_;
-    memory_ = std::make_unique_for_overwrite<char[]>(most * sizeof(T) + 3 * kLine);
-    buffer_ = memory_.get() + (kLine - reinterpret_cast<std::uintptr_t>(memory_.get()) % kLine) % kLine;
+    if (!room) {
+      memory_ = std::make_unique_for_overwrite<char[]>(size(most) + kLine);
+      room = memory_.get() + (kLine - reinterpret_cast<std::uintptr_t>(memory_.get()) % kLine) % kLine;
+    }
+    buffer_ = room;
 #else
     static_cast<void>(most);
     static_cast<void>(stream);
+    static_cast<void>(room);
 #endif
   }
 
@@ -76,7 +84,6 @@ class Out {
   }
 
  private:
-  static constexpr std::size_t kLine = 64;
   char *to_ = nullptr, *buffer_ = nullptr;
   std::size_t held_ = 0, skip_ = 0;
   std::unique_ptr<char[]> memory_;

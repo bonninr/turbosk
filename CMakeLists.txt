@@ -14,18 +14,25 @@ if(NOT pybind11_DIR)
 endif()
 find_package(pybind11 CONFIG REQUIRED)
 
-pybind11_add_module(_core csrc/module.cpp csrc/trees.cpp csrc/loops.cpp)
-target_link_libraries(_core PRIVATE Python::NumPy)
+find_package(Threads REQUIRED)
+pybind11_add_module(_core csrc/module.cpp csrc/transforms.cpp csrc/categories.cpp csrc/models.cpp csrc/order.cpp csrc/trees.cpp
+                    csrc/pool.cpp csrc/loops.cpp)
+target_link_libraries(_core PRIVATE Python::NumPy Threads::Threads)
 target_compile_definitions(_core PRIVATE NPY_NO_DEPRECATED_API=NPY_2_0_API_VERSION)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   target_sources(_core PRIVATE csrc/loops_avx2.cpp)
   target_compile_definitions(_core PRIVATE TURBOSK_AVX2)
-  set_source_files_properties(csrc/loops_avx2.cpp PROPERTIES
-                              COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2>")
+  if(MSVC)
+    set_source_files_properties(csrc/loops_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  else()
+    set_source_files_properties(csrc/loops_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mbmi;-mbmi2;-mpopcnt")
+  endif()
 endif()
 if(MSVC)
   target_compile_options(_core PRIVATE /W4 /wd4127)
 else()
-  target_compile_options(_core PRIVATE -Wall -Wextra -ffp-contract=off)  # a * b + c rounds twice, as in numpy
+  # a * b + c rounds twice, as in numpy. Checked copies of a few bytes are calls,
+  # which some distributions ask for: they take most of the time of a loop.
+  target_compile_options(_core PRIVATE -Wall -Wextra -ffp-contract=off -U_FORTIFY_SOURCE)
 endif()
 install(TARGETS _core DESTINATION turbosk)

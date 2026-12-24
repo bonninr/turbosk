@@ -9,7 +9,7 @@ import numpy as np
 import scipy.sparse as sparse
 from joblib import effective_n_jobs
 from sklearn import config_context, get_config
-from sklearn.preprocessing import OneHotEncoder
+from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, PolynomialFeatures, SplineTransformer, TargetEncoder
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor, ExtraTreeClassifier, ExtraTreeRegressor
 from turbonum import split
 
@@ -17,6 +17,8 @@ MIN_ITEMS = 1 << 17
 MIN_QUERIES = 1 << 11  # rows, for a search in a tree: far more work per item
 CHUNK = 1 << 18  # items worked on at a time, to stay within the cache
 TREES = (DecisionTreeClassifier, DecisionTreeRegressor, ExtraTreeClassifier, ExtraTreeRegressor)
+# How many times MIN_ITEMS it takes where most of a call holds the lock.
+HELD = {**dict.fromkeys((OneHotEncoder, OrdinalEncoder, PolynomialFeatures, SplineTransformer), 12), TargetEncoder: float("inf")}
 
 
 def ours() -> bool:
@@ -37,16 +39,21 @@ def first(args, kwargs):
     return (args[0] if args else None), args, kwargs
 
 
-def pieces(job, count, most=None):
+def pieces(job, count, most=None, work=None):
     """[job(lo, hi) for ranges of count], under the configuration of the
-    calling thread, or None if the call has to run in one piece."""
+    calling thread, or None if the call has to run in one piece. `most` threads
+    where the jobs hardly hold the lock of the interpreter, else one more for
+    each MIN_ITEMS of `work`: with little to do they only wait for the lock."""
     config = get_config()  # kept per thread
 
     def configured(lo, hi):
         with config_context(**config):
             return job(lo, hi)
 
-    return split.pieces(configured, split.bounds(count, most))
+    if most is None:
+        return split.pieces(configured, split.bounds(count, None if work is None else 1 + work // MIN_ITEMS))
+    parts = min(count, most)
+    return split.pieces(configured, [(count * k // parts, count * (k + 1) // parts) for k in range(parts)])
 
 
 def shell(estimator, **changed):
@@ -100,7 +107,7 @@ def _stack_csr(parts):
 
 def _one_by_one(estimator) -> bool:
     """Whether the parts of a model add up in a fixed order on one core."""
-    if getattr(estimator, "verbose", 0) or effective_n_jobs(getattr(estimator, "n_jobs", None)) != 1:
+    if getattr(estimator, "verbose", 0) or (hasattr(estimator, "n_jobs") and effective_n_jobs(estimator.n_jobs) != 1):
         return False
     # Other models may use BLAS, whose last bits depend on the number of rows.
     if getattr(estimator, "init", None) not in (None, "zero"):  # of gradient boosting
@@ -123,25 +130,31 @@ def plain(estimator, cls, X) -> bool:
     return ours() and get_config()["transform_output"] == "default" and _one_by_one(estimator)
 
 
+def _work(estimator, X) -> int:
+    """The size of a call in simple items; more members of an ensemble count."""
+    if hasattr(estimator, "_fit_method"):  # neighbours
+        return MIN_ITEMS * (len(X) // MIN_QUERIES)
+    return X.size * max(1, len(getattr(estimator, "estimators_", ())) // 8)
+
+
 def _fits(estimator, cls, X, kwargs) -> bool:
     if not is_table(X) or type(estimator) is not cls or not set(kwargs) <= {"check_input", "n_neighbors", "return_distance"}:
         return False
-    if hasattr(estimator, "_fit_method"):  # neighbours
-        if len(X) < MIN_QUERIES or estimator._fit_method not in ("kd_tree", "ball_tree") or callable(estimator.metric):
-            return False
-    elif X.size * max(1, len(getattr(estimator, "estimators_", ())) // 8) < MIN_ITEMS:
+    if hasattr(estimator, "_fit_method") and (estimator._fit_method not in ("kd_tree", "ball_tree") or callable(estimator.metric)):
+        return False
+    if _work(estimator, X) < MIN_ITEMS * HELD.get(cls, 1):
         return False
     return plain(estimator, cls, X)
 
 
-def by_rows(cls, original, prepare=lambda estimator, X: {}):
+def by_rows(cls, original, prepare=lambda estimator, X, **_: {}):
     """`prepare` gives attributes that the threads share."""
 
     @functools.wraps(original)
     def method(self, *args, **kwargs):
         X, args, kwargs = first(args, kwargs)
         if len(args) == 1 and _fits(self, cls, X, kwargs):
-            shared = prepare(self, X)
+            shared = prepare(self, X, **kwargs)
 
             def job(lo, hi):
                 # KBinsDiscretizer changes its encoder for the time of a call.
@@ -149,7 +162,7 @@ def by_rows(cls, original, prepare=lambda estimator, X: {}):
                 own = shell(self, **shared) if shared else own
                 return original(own, X[lo:hi], **kwargs)
 
-            found = pieces(job, len(X))
+            found = pieces(job, len(X), work=_work(self, X))
             found = found and join(found)
             if found is not None:
                 return found
@@ -178,9 +191,23 @@ def in_place(cls, original):
                     if done is not part:
                         part[...] = done
 
-            if pieces(job, len(X)) is not None:
+            if pieces(job, len(X), work=_work(self, X)) is not None:
                 return out
             return original(self, X)
         return whole(self, *args, **kwargs)
 
     return method
+
+
+def in_turn(original):
+    """Parallel of scikit-learn, which changes the warning filters around each
+    job. They belong to all threads: in one of ours a single job at a time goes
+    without, under the configuration that `pieces` has set."""
+
+    @functools.wraps(original, updated=())
+    def parallel(n_jobs=None, **kwargs):
+        if n_jobs == 1 and split.in_worker():
+            return lambda jobs: [job.function(*args, **own) for job, args, own in jobs]
+        return original(n_jobs, **kwargs)
+
+    return parallel
