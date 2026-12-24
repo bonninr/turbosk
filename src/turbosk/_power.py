@@ -17,6 +17,7 @@ from ._calls import pieces
 from ._fit import splits
 from ._kernels import KERNELS, LARGE, _done, share
 
+WORK = 16  # the logarithm and the power cost as much as this many items elsewhere
 EPS = np.finfo(np.float64).eps
 _held = threading.local()
 
@@ -92,7 +93,7 @@ def transform(self, X):
     stream = out.nbytes >= LARGE
 
     job = lambda lo, hi: _core.power(X[lo:hi], lambdas, center, scale, np.log1p, np.expm1, out[lo:hi], stream)
-    return out if _done(share(job, len(X), X.size)) else None
+    return out if _done(share(job, len(X), WORK * X.size)) else None
 
 
 KERNELS[PowerTransformer] = {"transform": transform}

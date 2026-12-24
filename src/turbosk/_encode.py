@@ -166,7 +166,7 @@ def confusion_matrices(original):
             if kind in ("binary", "multiclass") and (labels is None or np.array_equal(labels, present)):
                 if y.dtype == z.dtype == present.dtype and y.dtype.kind in "iuf":
                     found = attempt(_kernels.confusion, y, z, present)
-                    if found is not None:
+                    if found is not None and found[2].any():  # else the counts are floats
                         true, predicted, both = found
                         rest = len(y) - predicted - true + both
                         return np.stack([rest, predicted - both, true - both, both]).T.reshape(-1, 2, 2)

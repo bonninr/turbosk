@@ -22,3 +22,11 @@ CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# The tests need turbonum: the workflow installs both and runs them.
+[tool.cibuildwheel]
+skip = ["cp3??t-*", "*-musllinux_*"]
+build-verbosity = 1
+
+[tool.cibuildwheel.macos]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

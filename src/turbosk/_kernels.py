@@ -61,12 +61,15 @@ def _done(found) -> bool:
 def by_kernel(cls, kernel, slower):
     """`kernel` for the inputs it takes, `slower` for all others."""
 
+    pays = PAYS.get(cls, _always)
+
     @functools.wraps(slower)
     def method(self, *args, **kwargs):
         X, args, kwargs = first(args, kwargs)
-        if len(args) == 1 and not kwargs and plain(self, cls, X) and _readable(X) and X.shape[1] == getattr(self, "n_features_in_", 0):
+        if len(args) == 1 and not kwargs and type(X) is np.ndarray:
             try:
-                found = kernel(self, X)
+                fits = pays(self, X) and plain(self, cls, X) and _readable(X) and X.shape[1] == self.n_features_in_
+                found = kernel(self, X) if fits else None
             except Exception:
                 found = None
             if found is not None:
@@ -74,6 +77,22 @@ def by_kernel(cls, kernel, slower):
         return slower(self, *args, **kwargs)
 
     return method
+
+
+def _always(self, X) -> bool:
+    return True
+
+
+def _many_items(self, X) -> bool:
+    return X.size >= MIN_ITEMS
+
+
+def _rows(least):
+    return lambda self, X: len(X) >= least
+
+
+def _few_nodes(self, X) -> bool:
+    return self.tree_.node_count <= NODES * len(X)
 
 
 def _readable(X) -> bool:
@@ -567,7 +586,7 @@ def likelihood(original):
 
     @functools.wraps(original)
     def _joint_log_likelihood(self, X):
-        if type(self) is GaussianNB and type(X) is np.ndarray and X.ndim == 2 and _readable(X) and split.in_worker():
+        if split.in_worker() and type(self) is GaussianNB and type(X) is np.ndarray and X.ndim == 2 and _readable(X):
             try:
                 start = np.array([-0.5 * np.sum(np.log(2.0 * np.pi * self.var_[i, :])) for i in range(len(self.classes_))])
                 prior = np.array([np.log(p) for p in self.class_prior_])
@@ -608,3 +627,12 @@ KERNELS = {
 }
 # These ask scikit-learn what it makes of each category.
 ENCODERS = {OneHotEncoder: one_hot, OrdinalEncoder: ordinal, TargetEncoder: target}
+# From where on it pays to arrange the trees or to look at the categories.
+PAYS = {
+    **dict.fromkeys(ENCODERS, _many_items),
+    **dict.fromkeys(TREES, _few_nodes),
+    **dict.fromkeys((ensemble.RandomForestRegressor, ensemble.ExtraTreesRegressor, ensemble.BaggingRegressor), _rows(64)),
+    **dict.fromkeys((ensemble.RandomForestClassifier, ensemble.ExtraTreesClassifier, ensemble.BaggingClassifier), _rows(64)),
+    **dict.fromkeys((ensemble.AdaBoostRegressor, ensemble.IsolationForest), _rows(64)),
+    ensemble.GradientBoostingRegressor: _rows(1000),  # where a tree costs least
+}

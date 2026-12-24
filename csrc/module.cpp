@@ -1,3 +1,4 @@
+#define _CRT_SECURE_NO_WARNINGS  // getenv
 // What Python calls. Each function works on some of the rows in the calling
 // thread, without the GIL; src/turbosk/_kernels.py shares the rows out.
 #include <pybind11/numpy.h>
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cfenv>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -35,6 +37,7 @@ namespace {
 const Loops& loops() {
 #ifdef TURBOSK_AVX2
   static const bool avx2 = [] {
+    if (const char* wish = std::getenv("TURBOSK_BASELINE"); wish && *wish == '1') return false;  // for tests
 #ifdef _MSC_VER
     int r[4];
     __cpuid(r, 0);
