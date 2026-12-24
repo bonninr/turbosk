@@ -9,6 +9,9 @@ on:
       python:
         description: Python versions to build for (cp313, or cp3* for all)
         default: cp313
+      platforms:
+        description: Platforms to build for, as a JSON list; all if empty
+        default: ""
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -18,30 +21,38 @@ permissions:
   contents: read
 
 jobs:
-  # Which Pythons this run builds for, and where to test them.
+  # What this run builds for, and where to test it.
   plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       python: ${{ steps.plan.outputs.python }}
+      wheels: ${{ steps.plan.outputs.wheels }}
       tests: ${{ steps.plan.outputs.tests }}
     steps:
       - id: plan
         env:
           # A pull request gets one Python, a release all of them.
           PYTHON: ${{ github.event_name == 'pull_request' && 'cp313' || inputs.python || 'cp3*' }}
+          PLATFORMS: ${{ inputs.platforms }}
         run: |
           case "$PYTHON" in
             'cp3*') first=3.13 more='3.12 3.14 3.15' ;;
             cp31[2-9]) first=3.${PYTHON#cp3} more= ;;
             *) echo "::error::cp3* or one version such as cp313, not $PYTHON"; exit 1 ;;
           esac
-          rows=
-          for runner in ubuntu-24.04 ubuntu-24.04-arm windows-2022 windows-11-arm macos-15 macos-15-intel; do
+          wheels= rows=
+          for pair in manylinux_x86_64:ubuntu-24.04 manylinux_aarch64:ubuntu-24.04-arm win_amd64:windows-2022 win_arm64:windows-11-arm macosx_arm64:macos-15 macosx_x86_64:macos-15-intel; do
+            platform=${pair%%:*} runner=${pair#*:}
+            if [ -n "$PLATFORMS" ] && [[ "$PLATFORMS" != *"\"$platform\""* ]]; then continue; fi
+            wheels="$wheels,{\"runner\":\"$runner\",\"platform\":\"$platform\"}"
             rows="$rows,{\"runner\":\"$runner\",\"python\":\"$first\"}"
+            if [ "$platform" = manylinux_x86_64 ]; then
+              for python in $more; do rows="$rows,{\"runner\":\"ubuntu-24.04\",\"python\":\"$python\"}"; done
+            fi
           done
-          for python in $more; do rows="$rows,{\"runner\":\"ubuntu-24.04\",\"python\":\"$python\"}"; done
           echo "python=$PYTHON" >> "$GITHUB_OUTPUT"
+          echo "wheels={\"include\":[${wheels#,}]}" >> "$GITHUB_OUTPUT"
           echo "tests={\"include\":[${rows#,}]}" >> "$GITHUB_OUTPUT"
 
   wheels:
@@ -51,14 +62,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - {runner: ubuntu-24.04, platform: manylinux_x86_64}
-          - {runner: ubuntu-24.04-arm, platform: manylinux_aarch64}
-          - {runner: windows-2022, platform: win_amd64}
-          - {runner: windows-11-arm, platform: win_arm64}
-          - {runner: macos-15, platform: macosx_arm64}
-          - {runner: macos-15-intel, platform: macosx_x86_64}
+      matrix: ${{ fromJSON(needs.plan.outputs.wheels) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
