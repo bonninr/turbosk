@@ -7,8 +7,8 @@ name = "turbosk"
 version = "0.1.0"
 description = "Runs scikit-learn preprocessing and tree predictions on all cores, with the same results"
 readme = "README.md"
-requires-python = ">=3.11"
-dependencies = ["scikit-learn>=1.10,<1.11", "turbonum>=0.1.0"]
+requires-python = ">=3.12"
+dependencies = ["scikit-learn>=1.10,<1.11", "turbonum>=0.2.0"]
 
 [project.optional-dependencies]
 test = ["pytest", "pandas>=3"]

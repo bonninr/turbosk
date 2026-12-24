@@ -147,6 +147,9 @@ for group in GROUPS:
                 kind()
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
+                    # Once before the clock starts: either engine as it is in the
+                    # middle of a program, not right after the switch.
+                    once(f)
                     times.append(once(f))
         p, t = statistics.median(plain[1:]), statistics.median(turbo[1:])
         ratios.append(p / t)

@@ -35,6 +35,7 @@ from sklearn.preprocessing import (
     StandardScaler,
     TargetEncoder,
 )
+import turbonum
 from turbonum import set_threads, split, threads
 
 from . import _encode
@@ -120,6 +121,10 @@ def install() -> None:
     # All are made before the first is set: some classes inherit from others.
     new = [(cls, name, _faster(cls, name)) for cls, names in METHODS.items() for name in names]
     new += [(owner, name, make(getattr(owner, name))) for owner, name, make in _STEPS]
+    # The numpy steps in between, unless the program did this itself.
+    if not turbonum.installed():
+        turbonum.install()
+        _undo.append(turbonum.uninstall)
     for change in new:
         _replace(*change)
 
