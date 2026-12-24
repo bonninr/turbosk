@@ -793,12 +793,13 @@ def nearest_labels(original):
     return predict
 
 
-def _checked(name, kernel):
-    """`kernel` where it rounds as the compiled code that it stands in for."""
+def _checked(name, kernel, inner=False):
+    """`kernel` where it rounds as the compiled code that it stands in for.
+    `inner`: the original calls another method that is checked as well."""
 
     def make(original):
         def found(self, X):
-            if too_early(name, len(X) * self.estimators_.size if name == "boosting" else X.size):
+            if too_early(name, len(X) * self.estimators_.size if name == "boosting" else X.size, inner):
                 return original(self, X)
             return kernel(self, X) if rounds_alike(name) else None
 
@@ -844,8 +845,8 @@ MAKERS = {
     (QuantileTransformer, "transform"): _checked("interpolation", to_uniform),
     (QuantileTransformer, "inverse_transform"): _checked("interpolation", from_uniform),
     (ensemble.GradientBoostingRegressor, "predict"): _checked("boosting", _first_column(boosted)),
-    (ensemble.GradientBoostingClassifier, "predict"): _checked("boosting", _choices),
-    (ensemble.GradientBoostingClassifier, "predict_proba"): _checked("boosting", _chances),
+    (ensemble.GradientBoostingClassifier, "predict"): _checked("boosting", _choices, inner=True),
+    (ensemble.GradientBoostingClassifier, "predict_proba"): _checked("boosting", _chances, inner=True),
     (ensemble.GradientBoostingClassifier, "decision_function"): _checked("boosting", _scores),
     **{(cls, "transform"): make for cls, make in ENCODERS.items()},
     **{(ensemble.AdaBoostClassifier, name): _of_all_classes for name in ("predict", "predict_proba", "decision_function")},

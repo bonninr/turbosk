@@ -81,11 +81,15 @@ LEAST = {"interpolation": 1 << 16, "splines": 1 << 15, "boosting": 1 << 19}
 _asked = dict.fromkeys(LEAST, 0)
 
 
-def too_early(name, work) -> bool:
+def too_early(name, work, inner=False) -> bool:
     """Whether the comparison would take longer than the loops have saved with
-    this call of so much work and all before it."""
-    _asked[name] += work
-    return _asked[name] < LEAST[name]
+    this call of so much work and all before it. `inner`: scikit-learn's own
+    code asks once more, through another method, and is counted there."""
+    asked = _asked[name] + work
+    early = asked < LEAST[name]
+    if not (early and inner):
+        _asked[name] = asked
+    return early
 
 
 @functools.cache

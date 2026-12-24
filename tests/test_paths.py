@@ -481,16 +481,17 @@ def test_with_few_threads(given, monkeypatch):
     check(lambda: OneHotEncoder(sparse_output=False).fit_transform(X[:40_000, :3].round()))
 
 
-def test_first_calls_are_small(monkeypatch):
+@pytest.mark.parametrize("kind, method", [(GradientBoostingRegressor, "predict"), *((GradientBoostingClassifier, m) for m in ("predict", "predict_proba", "decision_function"))])
+def test_first_calls_are_small(kind, method, monkeypatch):
     """A comparison of the rounding takes longer than a few small calls: until
-    it pays, scikit-learn does the work."""
-    y = X[:, 0] * X[:, 1]
-    model, asked = GradientBoostingRegressor(n_estimators=10, random_state=0).fit(X[:500], y[:500]), []
+    it pays, scikit-learn does the work. Its own calls count once."""
+    y = X[:500, 0] * X[:500, 1]
+    model, asked = kind(n_estimators=10, random_state=0).fit(X[:500], y if kind is GradientBoostingRegressor else y > 0), []
     monkeypatch.setattr(turbosk._rounding, "LEAST", {"boosting": 10 * 2500})
     monkeypatch.setattr(turbosk._rounding, "_asked", {"boosting": 0})
     monkeypatch.setattr(turbosk._kernels, "rounds_alike", lambda name: asked.append(name) or True)
     for calls in (0, 0, 1, 2):
-        check(lambda: model.predict(X[:1000]))
+        check(lambda: getattr(model, method)(X[:1000]))
         assert len(asked) == calls
 
 
