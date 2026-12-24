@@ -1,13 +1,13 @@
 # turbosk
 
-Runs scikit-learn preprocessing and tree predictions on all cores. Programs stay as they are, and results are the same bit for bit.
+Runs scikit-learn preprocessing and tree predictions in fast loops on all cores. Programs stay as they are, and results are the same bit for bit.
 
 ```python
 import turbosk
 turbosk.install()
 ```
 
-Status: draft. Tested on Windows x64 with Python 3.13 and scikit-learn 1.10. Needs turbonum.
+Status: draft. Tested on Linux x64 with Python 3.13 and scikit-learn 1.10. Needs turbonum.
 
 ## What is faster
 
@@ -16,76 +16,83 @@ Status: draft. Tested on Windows x64 with Python 3.13 and scikit-learn 1.10. Nee
 - **Predictions**: decision trees, forests, bagging and AdaBoost of trees, gradient boosting, `IsolationForest`, `GaussianNB` and nearest neighbours found in a tree.
 - **Labels and scores**: `OrdinalEncoder` and `OneHotEncoder` on arrays of strings, `LabelEncoder`, `classification_report`, and `roc_auc_score` and `average_precision_score` with several classes.
 
-Speed-up over scikit-learn 1.10.0, 200,000 rows of 20 columns, 8 threads on 8 cores, median of 5 rounds (`python bench/bench.py`). CPU load of other programs before the run: 7% for `transform`, 20% for `predict`, 100% for `fit` and the other calls.
+Speed-up over scikit-learn 1.10.0, 200,000 rows of 20 columns, 8 threads on a 4-core Xeon E3-1240 v3 under Linux, median of 5 rounds (`python bench/bench.py`). Geometric mean of all 41 cases: **9.64x**.
 
 | `transform` | Faster |
 |---|---|
-| QuantileTransformer | 4.13x |
-| KBinsDiscretizer | 2.95x |
-| KBinsDiscretizer, one-hot | 2.46x |
-| OrdinalEncoder | 3.43x |
-| OneHotEncoder | 2.32x |
-| TargetEncoder | 3.67x |
-| PowerTransformer | 3.07x |
-| SplineTransformer | 1.54x |
-| PolynomialFeatures | 1.63x |
-| SimpleImputer | 1.72x |
-| StandardScaler | 1.76x |
-| MinMaxScaler | 1.61x |
-| MaxAbsScaler | 1.71x |
-| RobustScaler | 1.48x |
-| Normalizer | 1.52x |
-| Binarizer | 2.81x |
-| geometric mean | **2.22x** |
+| QuantileTransformer | 4.53x |
+| KBinsDiscretizer | 21.39x |
+| KBinsDiscretizer, one-hot | 46.81x |
+| OrdinalEncoder | 31.67x |
+| OneHotEncoder | 26.34x |
+| TargetEncoder | 31.90x |
+| PowerTransformer | 12.22x |
+| SplineTransformer | 18.60x |
+| PolynomialFeatures | 16.62x |
+| SimpleImputer | 8.21x |
+| StandardScaler | 5.69x |
+| MinMaxScaler | 4.30x |
+| MaxAbsScaler | 4.34x |
+| RobustScaler | 5.68x |
+| Normalizer | 5.24x |
+| Binarizer | 14.31x |
+| geometric mean | **11.93x** |
 
 | `predict` | Faster |
 |---|---|
-| DecisionTreeRegressor | 2.17x |
-| ExtraTreeRegressor | 2.43x |
-| RandomForestRegressor | 4.05x |
-| RandomForestClassifier | 4.05x |
-| ExtraTreesClassifier | 4.47x |
-| BaggingRegressor | 4.80x |
-| AdaBoostRegressor | 3.12x |
-| GradientBoostingRegressor | 3.70x |
-| IsolationForest | 4.85x |
-| GaussianNB | 2.44x |
-| KNeighborsClassifier, tree | 3.82x |
-| geometric mean | **3.50x** |
+| DecisionTreeRegressor | 5.67x |
+| ExtraTreeRegressor | 7.41x |
+| RandomForestRegressor | 9.80x |
+| RandomForestClassifier | 10.40x |
+| ExtraTreesClassifier | 10.48x |
+| BaggingRegressor | 44.42x |
+| AdaBoostRegressor | 8.07x |
+| GradientBoostingRegressor | 6.06x |
+| IsolationForest | 9.97x |
+| GaussianNB | 8.46x |
+| KNeighborsClassifier, tree | 3.63x |
+| geometric mean | **8.96x** |
 
 | `fit` | Faster |
 |---|---|
-| RobustScaler | 2.64x |
-| QuantileTransformer | 1.31x |
-| KBinsDiscretizer | 2.45x |
-| PowerTransformer | 2.60x |
-| SimpleImputer, median | 3.96x |
-| SimpleImputer, most frequent | 2.99x |
-| OrdinalEncoder | 2.91x |
-| OneHotEncoder | 2.79x |
-| TargetEncoder | 3.69x |
-| geometric mean | **2.71x** |
+| RobustScaler | 8.27x |
+| QuantileTransformer | 4.08x |
+| KBinsDiscretizer | 5.78x |
+| PowerTransformer | 12.10x |
+| SimpleImputer, median | 19.95x |
+| SimpleImputer, most frequent | 5.83x |
+| OrdinalEncoder | 5.95x |
+| OneHotEncoder | 6.00x |
+| TargetEncoder | 13.99x |
+| geometric mean | **8.02x** |
 
 | Other calls | Faster |
 |---|---|
-| TargetEncoder, fit_transform | 2.14x |
-| OrdinalEncoder, strings | 1.90x |
-| LabelEncoder, transform | 2.07x |
-| classification_report | 1.44x |
-| roc_auc_score, 5 classes | 2.16x |
-| geometric mean | **1.92x** |
+| TargetEncoder, fit_transform | 4.40x |
+| OrdinalEncoder, strings | 29.07x |
+| LabelEncoder, transform | 7.51x |
+| classification_report | 13.06x |
+| roc_auc_score, 5 classes | 2.60x |
+| geometric mean | **8.00x** |
 
 ## How it works
 
-Transforms and predictions treat the rows of `X` one by one, fits treat the columns one by one. Each thread runs scikit-learn's own code on some of them.
+Common cases run in C++ loops that do the arithmetic of scikit-learn in the same order, in one pass over `X` that also looks for infinite and missing values. A loop that meets something out of the ordinary hands the call back, so errors and warnings are scikit-learn's own.
 
-- Sparse and pandas inputs, subclasses, `copy=False` and small arrays go to scikit-learn in one piece.
+- Transforms work on blocks that fit into the first cache. Results larger than 8 MB are written past the caches.
+- Trees are arranged with brothers side by side for each call, and eight rows go down a tree together.
+- Encoders ask scikit-learn what it makes of each category, then look the values up. A fit sees the different values of each column only.
+- Fits that need quantiles sort each column once and leave the formula to numpy.
+- `PowerTransformer` takes the logarithms of a column once for the whole search. All logarithms and powers come from numpy's own loops.
+- On x86 the loops exist for AVX2 as well, chosen at run time.
+
+All other cases run scikit-learn's own code on threads: transforms and predictions treat the rows of `X` one by one, fits treat the columns one by one.
+
+- Sparse and pandas inputs, subclasses and `copy=False` go to scikit-learn in one piece, and so do small arrays without a loop of their own.
 - The configuration of the calling thread (`config_context`) applies to all parts.
 - Random numbers are drawn as in one call, and the generator ends in the same state.
 - Calls from other threads run in one piece: with `n_jobs` the cores are already taken.
 - When a part raises or warns, the call runs again in one piece.
-- Scalers go through `X` in pieces that fit into the cache.
-- Gradient boosting adds its trees up through `tree_.predict`, which lets the threads run side by side.
 - `StandardScaler.fit`, `SimpleImputer` with the mean, linear models and naive Bayes on counts stay in one piece: the last bits of their sums depend on the shape of the array.
 - Text features stay as they are: Python tokenises in one thread.
 
@@ -97,6 +104,8 @@ Random forests with `n_jobs` differ in the last bits from call to call in scikit
 pip install <path to turbonum> .[test]
 python -m pytest
 ```
+
+Building needs a C++20 compiler. `TURBOSK_BASELINE=1` turns the AVX2 loops off.
 
 ## Roadmap
 
