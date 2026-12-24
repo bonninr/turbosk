@@ -551,6 +551,9 @@ class Watched:
         return call
 
 
+turbosk._rounding.LEAST.update(dict.fromkeys(turbosk._rounding.LEAST, 0))  # here all calls are small
+
+
 @pytest.fixture
 def shared(monkeypatch):
     """What did the work: loops of turbosk by name, and "pieces" for each time
@@ -601,8 +604,7 @@ CALLS = {
     "ada": ["medians"],
     "isolation isolation_features": ["scores"],
     "bayes": ["likelihoods", "likelihoods pieces"],
-    "boosting_labels": ["predict"],
-    "ada_labels": ["labels pieces"],
+    "boosting_labels ada_labels": ["predict"],
     "near near_numbers": ["nearest pieces"],
     "normalizer_max quantile_normal imputer_indicator onehot_ignore target_labels minmax power power_box_cox "
     "polynomial_fortran spline_sparse spline_periodic spline_error near_labels": ["pieces"],

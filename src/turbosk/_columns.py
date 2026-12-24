@@ -165,8 +165,8 @@ def _column(series):
 def columns(X):
     """The columns of a frame, or None."""
     found = []
-    for j in range(X.shape[1]):
-        column = _column(X.iloc[:, j])
+    for _, series in X.items():
+        column = _column(series)
         if column is None:
             return None
         found.append(column)

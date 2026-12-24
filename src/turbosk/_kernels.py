@@ -41,13 +41,13 @@ from sklearn.utils._encode import _unique
 from turbonum import split, threads
 
 from . import _core
-from ._calls import MIN_ITEMS, MIN_QUERIES, TREES, first, ours, plain
-from ._rounding import rounds_alike
+from ._calls import MIN_ITEMS, MIN_QUERIES, TREES, first, ours, plain, shell
+from ._rounding import rounds_alike, too_early
 
 ANYTHING, NO_INFINITY, FINITE = 0, 1, 2
 CENTER_DIVIDE, MULTIPLY_ADD, THRESHOLD, FILL = range(4)
 ASSIGN, ADD, SCALED, COLUMNS = range(4)
-NODES = 4  # per row and tree, at most: more are not worth arranging anew
+NODES = 4  # per row and tree: with more it does not pay to arrange them anew
 
 
 def workers(work) -> int:
@@ -85,10 +85,6 @@ def _always(self, X) -> bool:
 
 def _rows(least):
     return lambda self, X: len(X) >= least
-
-
-def _few_nodes(self, X) -> bool:
-    return self.tree_.node_count <= NODES * len(X)
 
 
 def _readable(X) -> bool:
@@ -477,8 +473,6 @@ def arrange(estimators, rows, width=1, features=None, values=None, starts=()):
     new sums begin, which join the others when they are complete."""
     held, members = [e.tree_ for e in estimators], []
     nodes = sum(t.node_count for t in held)
-    if nodes > NODES * rows * len(held):
-        return None
     for k, (e, t) in enumerate(zip(estimators, held)):
         if type(e) not in TREES or e.is_categorical_ is not None or t.n_outputs != 1:
             return None
@@ -487,7 +481,8 @@ def arrange(estimators, rows, width=1, features=None, values=None, starts=()):
         state = t.__getstate__()  # quicker than the attributes, each of which is a new array
         chosen = None if features is None else np.ascontiguousarray(features[k], np.int64)
         members.append((state["nodes"], state["values"] if values is None else values[k], chosen, t.n_features))
-    return _core.Forest(width, members, _offsets(state["nodes"].dtype), workers(16 * nodes))
+    few = nodes > NODES * rows * len(held)
+    return _core.Forest(width, members, _offsets(state["nodes"].dtype), few, workers(16 * nodes))
 
 
 @functools.lru_cache(4)
@@ -604,6 +599,38 @@ def weighted_median(self, X):
     return out
 
 
+def _of_all_classes(original):
+    """AdaBoostClassifier.decision_function, and the methods that ask for it."""
+
+    def method(self, X):
+        members, count = self.estimators_, self.n_classes_
+        weights = np.asarray(self.estimator_weights_[: len(members)], np.float64)
+        if count < 2 or len(weights) != len(members) or not all(np.array_equal(e.classes_, self.classes_) for e in members):
+            return None
+        # What a tree adds for a row, by node: its weight for the class that it
+        # finds, and less than nothing for the others.
+        values = []
+        for e, weight in zip(members, weights):
+            found = e.tree_.value[:, 0].argmax(axis=1)
+            own = np.full((len(found), count), -1 / (count - 1) * weight)
+            own[np.arange(len(found)), found] = weight
+            values.append(own)
+        trees = arrange(members, len(X), count, values=values)
+        votes_ = trees and votes(trees, X, ADD, FINITE, count, len(members), float(self.estimator_weights_.sum()))
+        if votes_ is None:
+            return None
+        if count == 2:
+            votes_[:, 0] *= -1
+            votes_ = votes_.sum(axis=1)
+        else:
+            votes_ = np.asfortranarray(votes_)
+        if original.__name__ == "decision_function":
+            return votes_
+        return original(shell(self, decision_function=lambda X: votes_), X)
+
+    return method
+
+
 def isolation(self, X):
     """IsolationForest.score_samples."""
     if self.verbose:
@@ -657,11 +684,12 @@ def _likelihoods(self, X, classes, out):
 
 
 def likelihood(original):
-    """GaussianNB._joint_log_likelihood, in the thread that asks for it."""
+    """GaussianNB._joint_log_likelihood"""
 
     @functools.wraps(original)
     def _joint_log_likelihood(self, X):
-        if split.in_worker() and type(self) is GaussianNB and type(X) is np.ndarray and X.ndim == 2 and _readable(X):
+        free = ours() or split.in_worker()
+        if free and type(self) is GaussianNB and type(X) is np.ndarray and X.ndim == 2 and _readable(X):
             try:
                 out = np.empty((len(self.classes_), len(X)))
                 if _likelihoods(self, X, None, out):
@@ -757,11 +785,15 @@ def nearest_labels(original):
 def _checked(name, kernel):
     """`kernel` where it rounds as the compiled code that it stands in for."""
 
-    @functools.wraps(kernel)
-    def found(self, X):
-        return kernel(self, X) if rounds_alike(name) else None
+    def make(original):
+        def found(self, X):
+            if too_early(name, len(X) * self.estimators_.size if name == "boosting" else X.size):
+                return original(self, X)
+            return kernel(self, X) if rounds_alike(name) else None
 
-    return found
+        return found
+
+    return make
 
 
 MOST_NEAR = 64
@@ -777,12 +809,7 @@ KERNELS = {
     Normalizer: {"transform": normalize},
     SimpleImputer: {"transform": impute},
     PolynomialFeatures: {"transform": polynomial},
-    SplineTransformer: {"transform": _checked("splines", spline)},
     KBinsDiscretizer: {"transform": discretize},
-    QuantileTransformer: {
-        "transform": _checked("interpolation", to_uniform),
-        "inverse_transform": _checked("interpolation", from_uniform),
-    },
     TargetEncoder: {"transform": target},
     GaussianNB: {"predict": most_likely},
     tree.DecisionTreeRegressor: {"predict": _first_column(_tree_values)},
@@ -795,25 +822,23 @@ KERNELS = {
     ensemble.ExtraTreesClassifier: {"predict": forest(True, True), "predict_proba": forest(True)},
     ensemble.BaggingRegressor: {"predict": _first_column(forest(False, bagged=True))},
     ensemble.BaggingClassifier: {"predict": forest(True, True, True), "predict_proba": forest(True, bagged=True)},
-    ensemble.GradientBoostingRegressor: {"predict": _first_column(_checked("boosting", boosted))},
-    ensemble.GradientBoostingClassifier: {
-        "predict": _checked("boosting", _choices),
-        "predict_proba": _checked("boosting", _chances),
-        "decision_function": _checked("boosting", _scores),
-    },
     ensemble.AdaBoostRegressor: {"predict": weighted_median},
     ensemble.IsolationForest: {"score_samples": isolation},
 }
 # These may have to ask scikit-learn what it makes of each category.
 ENCODERS = {OneHotEncoder: one_hot, OrdinalEncoder: ordinal}
-# Those that need the original for some of the rows, by method.
-MAKERS = {**{(cls, "transform"): make for cls, make in ENCODERS.items()}, (KNeighborsClassifier, "predict"): nearest_labels}
-# From where on it pays to arrange the trees.
-PAYS = {
-    **dict.fromkeys(TREES, _few_nodes),
-    **dict.fromkeys((ensemble.RandomForestRegressor, ensemble.ExtraTreesRegressor, ensemble.BaggingRegressor), _rows(64)),
-    **dict.fromkeys((ensemble.RandomForestClassifier, ensemble.ExtraTreesClassifier, ensemble.BaggingClassifier), _rows(64)),
-    **dict.fromkeys((ensemble.AdaBoostRegressor, ensemble.IsolationForest), _rows(64)),
-    KNeighborsClassifier: _rows(MIN_QUERIES),
-    ensemble.GradientBoostingRegressor: _rows(1000),  # where a tree costs least
+# Those that need the original for some of the rows or calls, by method.
+MAKERS = {
+    (SplineTransformer, "transform"): _checked("splines", spline),
+    (QuantileTransformer, "transform"): _checked("interpolation", to_uniform),
+    (QuantileTransformer, "inverse_transform"): _checked("interpolation", from_uniform),
+    (ensemble.GradientBoostingRegressor, "predict"): _checked("boosting", _first_column(boosted)),
+    (ensemble.GradientBoostingClassifier, "predict"): _checked("boosting", _choices),
+    (ensemble.GradientBoostingClassifier, "predict_proba"): _checked("boosting", _chances),
+    (ensemble.GradientBoostingClassifier, "decision_function"): _checked("boosting", _scores),
+    **{(cls, "transform"): make for cls, make in ENCODERS.items()},
+    **{(ensemble.AdaBoostClassifier, name): _of_all_classes for name in ("predict", "predict_proba", "decision_function")},
+    (KNeighborsClassifier, "predict"): nearest_labels,
 }
+# From where on it pays.
+PAYS = {KNeighborsClassifier: _rows(MIN_QUERIES)}

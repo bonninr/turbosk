@@ -12,6 +12,7 @@ from sklearn.utils._set_output import _wrap_data_with_container
 
 from ._calls import first, ours, shell
 
+
 def is_frame(X) -> bool:
     pandas = sys.modules.get("pandas")
     return pandas is not None and type(X) is pandas.DataFrame
@@ -44,13 +45,20 @@ def fits(estimator, X) -> bool:
     return own.tolist() == known.tolist()
 
 
+def kinds(X):
+    """The types of the columns, if possible without the Series that pandas
+    makes of them."""
+    held = getattr(X, "_mgr", None)
+    return (held.get_dtypes() if hasattr(held, "get_dtypes") else X.dtypes).tolist()
+
+
 def numbers(X):
     """The array that scikit-learn makes of a frame of plain numbers, or None."""
-    kinds = X.dtypes.tolist()
-    if not kinds or not len(X) or not all(type(kind) is not str and isinstance(kind, np.dtype) and kind.kind in "iuf" for kind in kinds):
+    found = kinds(X)
+    if not found or not len(X) or not all(isinstance(kind, np.dtype) and kind.kind in "iuf" for kind in found):
         return None
     table = np.asarray(X)
-    return table if table.ndim == 2 and table.dtype == np.result_type(*kinds) else None
+    return table if table.ndim == 2 and table.dtype == np.result_type(*found) else None
 
 
 def takes_frames(cls, name, method, by_column=None):
@@ -71,7 +79,7 @@ def takes_frames(cls, name, method, by_column=None):
                     if type(X) is np.ndarray and not hasattr(self, "feature_names_in_"):
                         result = _on_array(self, method, X, args[1:], kwargs)
                 elif fits(self, X):
-                    alike = by_column is None or len(set(X.dtypes.tolist())) == 1
+                    alike = by_column is None or len(set(kinds(X))) == 1
                     table = numbers(X) if alike else None
                     if table is not None:
                         result = _on_array(self, method, table, args[1:], kwargs)

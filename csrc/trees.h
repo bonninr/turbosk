@@ -31,10 +31,11 @@ class Trees {
   // of the trees before.
   void part() { parts_.push_back(static_cast<i64>(sources_.size())); }
   // Arranges the trees added so far. The sources are of no use afterwards.
+  // Without it each prediction goes through them as they are.
   bool arrange(int threads);
 
   i64 width() const { return width_; }
-  i64 trees() const { return static_cast<i64>(all_.size()); }
+  i64 trees() const { return static_cast<i64>(all_.empty() ? sources_.size() : all_.size()); }
   i64 columns() const { return columns_; }
 
   // Up to kTile rows, `step` items apart. `keys` has room for `room(m)` numbers.
@@ -43,7 +44,10 @@ class Trees {
   template <class T>
   bool predict(const Loops&, const T* x, i64 step, i64 n, i64 m, Vote, int check, double scale, double divisor, u32* keys,
                double* out, i64 outputs) const;
-  std::size_t room(i64 m) const { return static_cast<std::size_t>((static_cast<i64>(used_.size()) + 1) * kTile + m); }
+  std::size_t room(i64 m) const {
+    if (all_.empty()) return static_cast<std::size_t>(m * kTile);
+    return static_cast<std::size_t>((static_cast<i64>(used_.size()) + 1) * kTile + m);
+  }
 
  private:
   struct One {
@@ -55,6 +59,7 @@ class Trees {
     Tree tree{};
     i64 columns = 0;
   };
+  static bool walk(const Source&, const float* x, i64 n, i64 m, i32* places);
   bool build(const Source&, One&) const;
   template <class N>
   bool build(const Source&, One&, std::vector<N>&) const;

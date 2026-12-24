@@ -19,8 +19,11 @@ import sklearn.preprocessing._data as _data
 import sklearn.preprocessing._encoders as _encoders
 import sklearn.preprocessing._target_encoder as _target
 import sklearn.utils._encode as _values
+import sklearn.utils._param_validation as _parameters
+import sklearn.utils.validation as _validation
 from scipy import optimize
 from sklearn import ensemble, neighbors, tree
+from sklearn.base import BaseEstimator
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.naive_bayes import GaussianNB
@@ -44,7 +47,7 @@ from sklearn.preprocessing import (
 import turbonum
 from turbonum import set_threads, threads
 
-from . import _columns, _compose, _encode, _kernels, _power
+from . import _asked, _columns, _compose, _encode, _kernels, _power
 from ._calls import by_rows, in_place, in_turn
 from ._fit import by_columns
 from ._frames import takes_frames
@@ -94,6 +97,11 @@ _COPYING = (Binarizer, MaxAbsScaler, MinMaxScaler, Normalizer, RobustScaler, Sta
 _NEAR = (KNeighborsClassifier, KNeighborsRegressor, NearestNeighbors)
 # Steps inside of scikit-learn, by the modules that hold them.
 _STEPS = (
+    (_validation, "_nw_is_into_df_or_series", _asked.framed_at_all),
+    (_validation, "_get_feature_names", _asked.feature_names),
+    (_column_transformer, "_get_feature_names", _asked.feature_names),
+    (_parameters, "signature", _asked.signature),
+    (BaseEstimator, "_get_param_names", _asked.param_names),
     (PowerTransformer, "_fit", _power.power_fit),
     (_data, "_incremental_mean_and_var", _kernels.first_moments),
     (_encoders._BaseEncoder, "_fit", _encode.encoder_fit),

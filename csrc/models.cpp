@@ -12,8 +12,9 @@ class Forest {
   // A tuple for each tree: its nodes and values as scikit-learn keeps them, the
   // features it was given or None, and their number. None where a new sum
   // starts. `offsets` are those of the fields of a node: the children, the
-  // feature, the threshold, and where missing values go.
-  Forest(i64 width, const py::list& members, const std::vector<i64>& offsets, int threads) : trees_(width) {
+  // feature, the threshold, and where missing values go. The trees stay `as_they_are`
+  // where there are few rows: to arrange them takes a look at each node.
+  Forest(i64 width, const py::list& members, const std::vector<i64>& offsets, bool as_they_are, int threads) : trees_(width) {
     require(offsets.size() == 5);
     for (const py::handle& member : members) {
       if (member.is_none()) {
@@ -24,7 +25,7 @@ class Forest {
       require(parts.size() == 4);
       const auto nodes = parts[0].cast<py::array>(), values = parts[1].cast<py::array>();
       const i64 n_features = parts[3].cast<i64>(), count = nodes.shape(0), step = nodes.strides(0);
-      require(nodes.ndim() == 1);
+      require(nodes.ndim() == 1 && 0 < count && count <= std::numeric_limits<i32>::max());
       for (std::size_t k = 0; k < 5; ++k) require(offsets[k] >= 0 && offsets[k] + (k < 4 ? 8 : 1) <= nodes.itemsize());
       require(holds<double>(values) && (values.flags() & py::array::c_style) && values.size() == count * width);
       const i64* chosen = nullptr;
@@ -36,6 +37,10 @@ class Forest {
       const char* const at = static_cast<const char*>(nodes.data());
       trees_.add({at + offsets[0], at + offsets[1], at + offsets[2], at + offsets[3], at + offsets[4], step,
                   static_cast<const double*>(values.data()), chosen, count, n_features});
+    }
+    if (as_they_are) {
+      kept_ = members;
+      return;
     }
     bool built;
     {
@@ -176,6 +181,7 @@ class Forest {
   }
 
   Trees trees_;
+  py::object kept_;  // the arrays of trees that stay as they are
 };
 
 // The class with the largest prior[c] + (start[c] - 0.5 * distance from its
@@ -454,7 +460,7 @@ class Points {
 
 void add_models(py::module_& m) {
   py::class_<Forest>(m, "Forest")
-      .def(py::init<i64, const py::list&, const std::vector<i64>&, int>())
+      .def(py::init<i64, const py::list&, const std::vector<i64>&, bool, int>())
       .def("predict", &Forest::predict)
       .def("labels", &Forest::labels)
       .def("scores", &Forest::scores)

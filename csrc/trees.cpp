@@ -155,6 +155,38 @@ bool Trees::arrange(int threads) {
   return built;
 }
 
+// The leaves of n rows of m floats, some rows at a time: while the memory
+// looks for the node of one, the others go on.
+bool Trees::walk(const Source& tree, const float* x, i64 n, i64 m, i32* places) {
+  constexpr i64 kSome = 8;
+  for (i64 at = 0; at < n; at += kSome) {
+    const i64 size = std::min(kSome, n - at);
+    i64 place[kSome] = {};
+    bool moved = true;
+    for (i64 depth = 0; moved; ++depth) {
+      if (depth > tree.count) return false;  // in a circle
+      moved = false;
+      for (i64 k = 0; k < size; ++k) {
+        const i64 down = place[k] * tree.step, left = item<i64>(tree.left + down);
+        if (left < 0) continue;
+        i64 feature = item<i64>(tree.feature + down);
+        if (feature < 0 || feature >= tree.n_features) return false;
+        if (tree.features) feature = tree.features[feature];
+        if (feature < 0 || feature >= m) return false;
+        const float v = x[(at + k) * m + feature];
+        const i64 right = item<i64>(tree.right + down);
+        i64 next = v <= item<double>(tree.threshold + down) ? left : right;
+        if (v != v) next = item<unsigned char>(tree.missing + down) ? left : right;
+        if (next < 0 || next >= tree.count) return false;
+        place[k] = next;
+        moved = true;
+      }
+    }
+    for (i64 k = 0; k < size; ++k) places[at + k] = static_cast<i32>(place[k]);
+  }
+  return true;
+}
+
 template <class T>
 bool Trees::predict(const Loops& loops, const T* x, i64 step, i64 n, i64 m, Vote vote, int check, double scale, double divisor,
                     u32* keys, double* out, i64 outputs) const {
@@ -163,13 +195,22 @@ bool Trees::predict(const Loops& loops, const T* x, i64 step, i64 n, i64 m, Vote
     else return loops.d;
   }();
   bool missing = false;
-  // Unused features end up in the last column: they still have to be ordinary.
-  i32* const where = reinterpret_cast<i32*>(keys + (used_.size() + 1) * kTile);
-  for (i64 j = 0; j < m; ++j) {
-    const i32 place = j < columns_ ? place_[static_cast<std::size_t>(j)] : -1;
-    where[j] = place < 0 ? static_cast<i32>(used_.size()) : place;
+  const bool arranged = !all_.empty();
+  float* const floats = reinterpret_cast<float*>(keys);
+  if (arranged) {
+    // Unused features end up in the last column: they still have to be ordinary.
+    i32* const where = reinterpret_cast<i32*>(keys + (used_.size() + 1) * kTile);
+    for (i64 j = 0; j < m; ++j) {
+      const i32 place = j < columns_ ? place_[static_cast<std::size_t>(j)] : -1;
+      where[j] = place < 0 ? static_cast<i32>(used_.size()) : place;
+    }
+    if (!own.keys(x, step, n, m, where, check, keys, missing)) return false;
+  } else {
+    for (i64 i = 0; i < n; ++i) {
+      if (!own.ordinary(x + i * step, m, check)) return false;
+      for (i64 j = 0; j < m; ++j) floats[i * m + j] = static_cast<float>(x[i * step + j]);
+    }
   }
-  if (!own.keys(x, step, n, m, where, check, keys, missing)) return false;
   if (vote == Vote::add) std::fill_n(out, n * outputs, 0.0);
   const i64 width = width_, count = trees();
   alignas(64) i32 found[kTile];
@@ -187,9 +228,16 @@ bool Trees::predict(const Loops& loops, const T* x, i64 step, i64 n, i64 m, Vote
       std::fill_n(out, n * outputs, 0.0);
       ++next;
     }
-    const One& one = all_[static_cast<std::size_t>(t)];
-    loops.descend(one.tree, keys, n, missing, found);
-    const double* const values = one.values.data();
+    const double* values;
+    if (arranged) {
+      const One& one = all_[static_cast<std::size_t>(t)];
+      loops.descend(one.tree, keys, n, missing, found);
+      values = one.values.data();
+    } else {
+      const Source& tree = sources_[static_cast<std::size_t>(t)];
+      if (!walk(tree, floats, n, m, found)) return false;
+      values = tree.values;
+    }
     switch (vote) {
       case Vote::assign:
         for (i64 i = 0; i < n; ++i) std::copy_n(values + found[i] * width, width, out + i * width);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <exception>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -92,6 +93,11 @@ thread_local int t_slot = 0;
 class Pool {
  public:
   bool run(i64 count, i64 grain, int threads, const std::function<bool(i64, i64)>& part) {
+    try {
+      for (; made_ < threads - 1; ++made_) std::thread([this, k = made_ + 1] { worker(k); }).detach();
+    } catch (const std::exception&) {  // the system has no more threads to give
+      threads = made_ + 1;
+    }
     part_ = &part;
     threads_ = threads;
     // Pieces small enough that nobody waits long for the last one.
@@ -101,10 +107,6 @@ class Pool {
       lanes_[k].end = k + 1 == threads ? count : count / grain * (k + 1) / threads * grain;
     }
     fine_.store(true, std::memory_order_relaxed);
-    while (made_ < threads - 1) {
-      ++made_;
-      std::thread([this, k = made_] { worker(k); }).detach();
-    }
     if (++round_ == 0) ++round_;  // 0 stands for no round
     open_.store(round_);
     for (int k = 1; k < threads; ++k) lanes_[k].wake.store(round_);

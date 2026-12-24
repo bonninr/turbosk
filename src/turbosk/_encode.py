@@ -320,35 +320,66 @@ def checked_targets(original):
     def _check_targets(y_true, y_pred, sample_weight=None, **kwargs):
         if sample_weight is None:
             last = getattr(_held, "checked", None)
-            if last is not None and last[0]() is y_true is not None and last[1]() is y_pred is not None:
+            if _same_targets(last, y_true, y_pred):
                 return last[2], last[3].copy(), y_true, y_pred, None
         found = original(y_true, y_pred, sample_weight, **kwargs)
         kind, labels, y, z, _ = found
         if sample_weight is None and type(y) is type(z) is np.ndarray and y is not y_true and z is not y_pred:
-            _held.checked = weakref.ref(y), weakref.ref(z), kind, labels
+            if 2 * len(labels) <= len(y):  # with more, each check has a warning
+                _held.checked = weakref.ref(y), weakref.ref(z), kind, labels, {}
         return found
 
     return _check_targets
 
 
+def _same_targets(last, y_true, y_pred) -> bool:
+    return last is not None and last[0]() is y_true is not None and last[1]() is y_pred is not None
+
+
 def confusion_matrices(original):
-    """multilabel_confusion_matrix of two lines of numbers, counted in one go."""
+    """multilabel_confusion_matrix of two lines of numbers, counted in one go.
+    The averages of a report ask for the same one again."""
 
     @functools.wraps(original)
     def multilabel_confusion_matrix(y_true, y_pred, *, sample_weight=None, labels=None, samplewise=False):
-        long = type(y_true) is type(y_pred) is np.ndarray and y_true.ndim == y_pred.ndim == 1 and y_true.size >= LINE
-        if long and sample_weight is None and not samplewise and ours():
-            kind, present, y, z, _ = _classification._check_targets(y_true, y_pred)
-            if kind in ("binary", "multiclass") and (labels is None or np.array_equal(labels, present)):
-                if y.dtype == z.dtype == present.dtype and y.dtype.kind in "iuf":
-                    found = attempt(_kernels.confusion, y, z, present)
-                    if found is not None and found[2].any():  # else the counts are floats
-                        true, predicted, both = found
-                        rest = len(y) - predicted - true + both
-                        return np.stack([rest, predicted - both, true - both, both]).T.reshape(-1, 2, 2)
-        return original(y_true, y_pred, sample_weight=sample_weight, labels=labels, samplewise=samplewise)
+        found, key, last = None, None, getattr(_held, "checked", None)
+        if type(y_true) is type(y_pred) is np.ndarray and sample_weight is None and not samplewise and ours():
+            if _same_targets(last, y_true, y_pred) and type(labels) is np.ndarray and labels.dtype.kind in "biufU":
+                key = labels.dtype.str, labels.tobytes()
+                if key in last[4]:
+                    return last[4][key].copy()
+            found = _counted(y_true, y_pred, labels)
+        if found is None:
+            found = original(y_true, y_pred, sample_weight=sample_weight, labels=labels, samplewise=samplewise)
+        if key is not None:
+            last[4][key] = found.copy()
+        return found
 
     return multilabel_confusion_matrix
+
+
+def _counted(y_true, y_pred, labels):
+    """The matrices of whole or real numbers, or None."""
+    if y_true.ndim != 1 or y_pred.ndim != 1 or not len(y_true):
+        return None
+    try:
+        with warnings.catch_warnings():  # they are the original's to give
+            warnings.simplefilter("error")
+            kind, present, y, z, _ = _classification._check_targets(y_true, y_pred)
+    except Exception:
+        return None
+    if kind not in ("binary", "multiclass") or not (labels is None or np.array_equal(labels, present)):
+        return None
+    if any(line.dtype.kind in "bu" or line.dtype != y.dtype for line in (y, z, present)):
+        if any(line.dtype.kind not in "biu" or line.dtype == np.uint64 for line in (y, z, present)):
+            return None
+        y, z, present = (line.astype(np.int64, copy=False) for line in (y, z, present))
+    found = attempt(_kernels.confusion, y, z, present) if y.dtype.kind in "if" else None
+    if found is None or not found[2].any():  # then the counts are floats
+        return None
+    true, predicted, both = found
+    rest = len(y) - predicted - true + both
+    return np.stack([rest, predicted - both, true - both, both]).T.reshape(-1, 2, 2)
 
 
 def _is_area(metric) -> bool:

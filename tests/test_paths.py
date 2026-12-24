@@ -4,6 +4,8 @@ import os
 import platform
 import subprocess
 import sys
+import threading
+import warnings
 
 import numpy as np
 import pytest
@@ -21,6 +23,7 @@ from sklearn.metrics import accuracy_score, classification_report, confusion_mat
 from sklearn.model_selection import KFold, StratifiedKFold
 from sklearn.naive_bayes import GaussianNB
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor, NearestNeighbors
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import (
     KBinsDiscretizer,
     MaxAbsScaler,
@@ -389,6 +392,107 @@ print(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), int(np.array_equal(mod
     assert _python(code) == ["0", "1"]
 
 
+FEW_THREADS = """
+import os, sys, threading, warnings
+import numpy as np, pandas as pd, turbosk
+from sklearn.compose import make_column_transformer
+from sklearn.ensemble import GradientBoostingRegressor, RandomForestClassifier
+from sklearn.metrics import classification_report
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import *
+warnings.simplefilter("ignore")
+turbosk.set_threads(8)
+r = np.random.default_rng(0)
+x = r.normal(size=(40_000, 12)); y = (x[:, 0] > x[:, 1]).astype(int); some = slice(0, 500)
+frame = pd.DataFrame({"a": x[:, 0], "b": x[:, 1], "c": r.choice(["x", "y", "z"], len(x)), "d": r.integers(0, 9, len(x))})
+parts = make_column_transformer((make_pipeline(StandardScaler(), KBinsDiscretizer(5, encode="ordinal", quantile_method="averaged_inverted_cdf")), ["a", "b"]), (OneHotEncoder(sparse_output=False), ["c", "d"]), (TargetEncoder(cv=3), ["c", "d"]))
+forest, trees = RandomForestClassifier(9, random_state=0).fit(x[some], y[some]), GradientBoostingRegressor(n_estimators=9).fit(x[some], x[some, 0])
+near = KNeighborsClassifier(3, algorithm="ball_tree").fit(x[some, :3], y[some])
+
+def results():
+    before = x.tobytes(), frame.to_csv()
+    fits = [QuantileTransformer(n_quantiles=50, random_state=0), RobustScaler(), PowerTransformer(), Normalizer("l1"), SplineTransformer(), PolynomialFeatures(2), KBinsDiscretizer(4, encode="onehot-dense")]
+    found = [f.fit(x).transform(x) for f in fits] + [np.asarray(m.predict_proba(x)) if hasattr(m, "predict_proba") else m.predict(x) for m in (forest, trees)]
+    np.random.seed(0)
+    found += [near.predict(x[:, :3]), parts.fit_transform(frame, y), parts.transform(frame), np.array(classification_report(y, forest.predict(x)))]
+    assert before == (x.tobytes(), frame.to_csv())
+    return [np.asarray(f).tobytes() for f in found]
+
+wanted = results()
+turbosk.install()
+if sys.argv[1] == "fork":
+    alike = results() == wanted
+    child = os.fork()
+    if not child:
+        try:
+            alike = results() == wanted
+        finally:
+            os._exit(not alike)
+    alike = alike and not os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+else:
+    try:
+        threading.Thread(target=int).start()
+        sys.exit(77)
+    except RuntimeError:
+        pass
+    alike = results() == wanted
+sys.exit(not alike)
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="other systems have no such limits")
+@pytest.mark.parametrize("way", ["fork", "none"])
+def test_without_threads(way):
+    """In a process made by fork, and where the system gives no threads at all:
+    none has room for a stack of 2^47 bytes."""
+    import resource
+
+    def limit():
+        if way == "none":
+            resource.setrlimit(resource.RLIMIT_STACK, (1 << 47, resource.getrlimit(resource.RLIMIT_STACK)[1]))
+
+    alone = {name: "1" for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS")}
+    done = subprocess.run([sys.executable, "-c", FEW_THREADS, way], env={**os.environ, **alone}, preexec_fn=limit, capture_output=True, text=True, timeout=240)
+    if done.returncode == 77:
+        pytest.skip("this system gives threads all the same")
+    assert done.returncode == 0, done.stderr[-2000:]
+
+
+@pytest.mark.parametrize("given", [0, 1, 3])
+def test_with_few_threads(given, monkeypatch):
+    """A system may refuse a new thread at any point: the results stay the same."""
+    start, left = threading.Thread.start, [given]
+
+    def refuse(self):
+        if not left[0]:
+            raise RuntimeError("can't start new thread")
+        left[0] -= 1
+        start(self)
+
+    turbosk.set_threads(8)
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    monkeypatch.setattr(split, "_threads", split._Threads())
+    model = make_pipeline(Normalizer("max"), SplineTransformer(order="F"), RobustScaler(copy=True))
+    check(lambda: model.fit(X[:9000]).transform(X[:9000]))
+    check(lambda: PowerTransformer().fit_transform(X[:9000]))
+    check(lambda: KNeighborsClassifier(3, algorithm="ball_tree").fit(X[:500, :2], X[:500, 3] > 0).predict(X[:9000, :2]))
+    check(lambda: OneHotEncoder(sparse_output=False).fit_transform(X[:40_000, :3].round()))
+
+
+def test_first_calls_are_small(monkeypatch):
+    """A comparison of the rounding takes longer than a few small calls: until
+    it pays, scikit-learn does the work."""
+    y = X[:, 0] * X[:, 1]
+    model, asked = GradientBoostingRegressor(n_estimators=10, random_state=0).fit(X[:500], y[:500]), []
+    monkeypatch.setattr(turbosk._rounding, "LEAST", {"boosting": 10 * 2500})
+    monkeypatch.setattr(turbosk._rounding, "_asked", {"boosting": 0})
+    monkeypatch.setattr(turbosk._kernels, "rounds_alike", lambda name: asked.append(name) or True)
+    for calls in (0, 0, 1, 2):
+        check(lambda: model.predict(X[:1000]))
+        assert len(asked) == calls
+
+
 def test_filters_of_warnings():
     """Threads that run scikit-learn's own Parallel leave the filters of the others alone."""
     model = KNeighborsClassifier(3, algorithm="ball_tree").fit(X[:500, :2], X[:500, 3] > 0)
@@ -558,3 +662,52 @@ def test_other_rounding(other_rounding, shared):  # noqa: F811
         check(lambda: _fitted(model, CODES, target))
         check(lambda: _fitted(model, CODES, target, method="fit_transform"))
     assert not {"quantiles", "splines", "nearest", "predict", "labels", "target_means", "fold_means"} & set(shared)
+
+
+def test_reports():
+    """The averages of a report share one count, which is for these labels only."""
+    y, z = CODES[:, 0], np.where(X[:, 0] > 0, CODES[:, 0], CODES[:, 1])
+    for n in (1, 2, 30, 45, 3000, len(y)):
+        for a, b in ((y, z), (y.astype(int), z.astype(int)), (y > 5, z > 5), ((y > 5).astype(int), z > 5), (y.astype(np.uint8), z.astype(np.int32)), (y > 99, y < 99)):
+            for more in ({}, {"labels": [0, 1]}, {"labels": [3, 1, 0], "zero_division": 0}, {"labels": range(25), "zero_division": 1}):
+                check(lambda: np.array(classification_report(a[:n], b[:n], **more)))
+                check(lambda: f1_score(a[:n], b[:n], average="macro", **more))
+    check(lambda: np.array(classification_report(y.astype(str), z.astype(str))))
+    a, b = y.astype(int), z.astype(int)
+    assert classification_report(a, b) != classification_report(a, b[::-1]) != classification_report(b, a)
+
+
+def test_repeated_warnings():
+    """As many as without turbosk, also where each step of a report has one."""
+    y = np.arange(40)
+    for a, b in ((y, y[::-1]), (y % 25, y % 24), (y % 3, y % 2)):
+        counts = []
+        for on in (False, True):
+            turbosk.install() if on else turbosk.uninstall()
+            with warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                classification_report(a, b)
+            counts.append([str(w.message) for w in seen])
+        assert counts[0] == counts[1]
+
+
+def test_parameters_are_known():
+    """The names of the parameters of a class, also for one made later or changed."""
+
+    class Own(StandardScaler):
+        def __init__(self, one=1, *, two=2):
+            self.one, self.two = one, two
+
+    def names():
+        return Own._get_param_names(), StandardScaler._get_param_names(), str(clone(Own(two=3)))
+
+    turbosk.uninstall()
+    wanted = names()
+    turbosk.install()
+    assert names() == names() == wanted
+    StandardScaler._get_param_names().clear()
+    assert names() == wanted
+    Own.__init__ = lambda self, three=3: setattr(self, "three", three)
+    assert Own._get_param_names() == ["three"]
+    turbosk.uninstall()
+    assert "_get_param_names" not in vars(StandardScaler) and Own._get_param_names() == ["three"]

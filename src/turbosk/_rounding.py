@@ -75,6 +75,19 @@ def encodings(rng):
 CHECKS = {check.__name__: check for check in (interpolation, splines, boosting, distances, encodings)}
 
 
+# How much a loop is asked to do before a comparison pays, in numbers of X or
+# in rows for each tree. Up to there scikit-learn does the work.
+LEAST = {"interpolation": 1 << 16, "splines": 1 << 15, "boosting": 1 << 19}
+_asked = dict.fromkeys(LEAST, 0)
+
+
+def too_early(name, work) -> bool:
+    """Whether the comparison would take longer than the loops have saved with
+    this call of so much work and all before it."""
+    _asked[name] += work
+    return _asked[name] < LEAST[name]
+
+
 @functools.cache
 def rounds_alike(name) -> bool:
     try:
