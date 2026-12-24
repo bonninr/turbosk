@@ -47,6 +47,7 @@ struct FloatLoops {
   void (*divide_rows)(const T* x, const T* norms, T* out, i64 n, i64 m);
   bool (*products)(const T* x, T* out, i64 m, const Run*, i64 runs);  // one row
   bool (*to_float)(const T* x, float* out, i64 n, int check);
+  bool (*ordinary)(const T* x, i64 n, int check);
   void (*bins)(const T* x, const T* edges, i64 count, i32* out);  // kStrip values
 };
 

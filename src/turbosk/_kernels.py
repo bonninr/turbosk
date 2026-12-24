@@ -64,7 +64,7 @@ def by_kernel(cls, kernel, slower):
     @functools.wraps(slower)
     def method(self, *args, **kwargs):
         X, args, kwargs = first(args, kwargs)
-        if len(args) == 1 and not kwargs and plain(self, cls, X) and _solid(X) and X.shape[1] == getattr(self, "n_features_in_", 0):
+        if len(args) == 1 and not kwargs and plain(self, cls, X) and _readable(X) and X.shape[1] == getattr(self, "n_features_in_", 0):
             try:
                 found = kernel(self, X)
             except Exception:
@@ -76,10 +76,12 @@ def by_kernel(cls, kernel, slower):
     return method
 
 
-def _solid(X) -> bool:
-    kinds = X.dtype.type in (np.float64, np.float32, np.int64, np.int32) and X.dtype.isnative
+def _readable(X) -> bool:
+    kinds = X.dtype.type in (np.float64, np.float32, np.int64, np.int32) and X.dtype.isnative and X.flags.aligned
+    # Rows lie one after the other, if with gaps: copies of X keep that order.
+    ordered = X.flags.c_contiguous or (X.ndim == 2 and X.strides[0] >= X.strides[1] * X.shape[1] > 0)
     # Results too small to be ordinary numbers go unnoticed, as in numpy.
-    return kinds and X.flags.c_contiguous and X.flags.aligned and len(X) > 0 and np.geterr()["under"] == "ignore"
+    return kinds and ordered and len(X) > 0 and np.geterr()["under"] == "ignore"
 
 
 # ---- Values one by one ---------------------------------------------------------
@@ -88,7 +90,7 @@ def _solid(X) -> bool:
 def _each(kind, X, a, b, check):
     if X.dtype.kind != "f" or not a.dtype == b.dtype == X.dtype:
         return None
-    out = np.empty_like(X)
+    out = np.empty(X.shape, X.dtype)
     stream, a, b = out.nbytes >= LARGE, np.ascontiguousarray(a), np.ascontiguousarray(b)
     job = lambda lo, hi: _core.each(kind, X[lo:hi], a, b, out[lo:hi], check, stream)
     return out if _done(share(job, len(X), X.size)) else None
@@ -141,12 +143,12 @@ def impute(self, X):
 def normalize(self, X):
     if self.norm != "l2" or X.dtype.kind != "f":
         return None
-    out = np.empty_like(X)
+    out = np.empty(X.shape, X.dtype)
     stream = out.nbytes >= LARGE
 
     def job(lo, hi):
         for at in range(lo, hi, BLOCK):
-            part = X[at : min(at + BLOCK, hi)]
+            part = np.ascontiguousarray(X[at : min(at + BLOCK, hi)])
             # The sums are numpy's: their order depends on the processor.
             if not _core.normalize(part, np.einsum("ij,ij->i", part, part), out[at : at + len(part)], stream):
                 return False
@@ -236,7 +238,7 @@ def discretize(self, X):
         return None
     edges = [np.ascontiguousarray(e[1:-1]) for e in self.bin_edges_]
     if self.encode == "ordinal":
-        out = np.empty_like(X)
+        out = np.empty(X.shape, X.dtype)
         stream = out.nbytes >= LARGE
         return out if _done(share(lambda lo, hi: _core.bins(X[lo:hi], edges, None, out[lo:hi], stream), len(X), X.size)) else None
     encoder = self._encoder
@@ -565,7 +567,7 @@ def likelihood(original):
 
     @functools.wraps(original)
     def _joint_log_likelihood(self, X):
-        if type(self) is GaussianNB and type(X) is np.ndarray and X.ndim == 2 and _solid(X) and split.in_worker():
+        if type(self) is GaussianNB and type(X) is np.ndarray and X.ndim == 2 and _readable(X) and split.in_worker():
             try:
                 start = np.array([-0.5 * np.sum(np.log(2.0 * np.pi * self.var_[i, :])) for i in range(len(self.classes_))])
                 prior = np.array([np.log(p) for p in self.class_prior_])

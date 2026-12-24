@@ -117,6 +117,18 @@ bool to_float(const T* x, float* out, i64 n, int check) {
   return to_float_loop<kAnything>(x, out, n);
 }
 
+template <int check, class T>
+bool ordinary_loop(const T* x, i64 n) {
+  typename Bits<T>::type bad = 0;
+  for (i64 i = 0; i < n; ++i) bad |= odd<T, check>(x[i]);
+  return bad == 0;
+}
+
+template <class T>
+bool ordinary(const T* x, i64 n, int check) {
+  return check == kFinite ? ordinary_loop<kFinite>(x, n) : ordinary_loop<kNoInfinity>(x, n);
+}
+
 // How many of the ascending edges are not above x.
 template <class T>
 void bins(const T* x, const T* edges, i64 count, i32* out) {
@@ -235,7 +247,7 @@ double distance(const double* x, const double* mean, const double* variance, i64
 
 template <class T>
 constexpr FloatLoops<T> float_loops() {
-  return {each<T>, divide_rows<T>, products<T>, to_float<T>, bins<T>};
+  return {each<T>, divide_rows<T>, products<T>, to_float<T>, ordinary<T>, bins<T>};
 }
 
 }  // namespace

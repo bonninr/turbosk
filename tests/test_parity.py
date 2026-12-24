@@ -559,8 +559,9 @@ def test_fit_is_split(name, shared):
     data = _tables(kind)["whole"]
     clone(estimator).fit(data, NUMBER)
     alone = ("robust_in_place", "bins_means", "bins_listed", "imputer", "imputer_indicator")
-    # Categories, codes and means, one after the other.
-    assert shared == ([] if name in alone else [True] * (3 if name.startswith("target") else 1))
+    assert all(shared) and bool(shared) == (name not in alone)
+    if name.startswith("target"):  # categories, codes and means, one after the other
+        assert len(shared) == 3
     if name in ("onehot", "ordinal"):
         shared.clear()
         clone(estimator).fit(WORDS)

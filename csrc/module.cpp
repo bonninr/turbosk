@@ -119,6 +119,34 @@ struct Table {  // with any layout; steps in items
   }
 };
 
+// Some rows at a time as one piece: a copy where they have gaps between them.
+template <class T>
+class Rows {
+ public:
+  explicit Rows(const Table<T>& x) : x_(x) {}
+  void hold(i64 rows) {
+    if (!solid()) copy_.resize(static_cast<std::size_t>(rows * x_.m));
+  }
+  bool solid() const { return x_.column == 1 && (x_.row == x_.m || x_.n < 2); }
+  const T* at(i64 first, i64 rows) {
+    const T* from = x_.data + first * x_.row;
+    if (solid()) return from;
+    T* to = copy_.data();
+    for (i64 i = 0; i < rows; ++i, from += x_.row, to += x_.m) {
+      if (x_.column == 1) {
+        std::memcpy(to, from, static_cast<std::size_t>(x_.m) * sizeof(T));
+      } else {
+        for (i64 j = 0; j < x_.m; ++j) to[j] = from[j * x_.column];
+      }
+    }
+    return copy_.data();
+  }
+
+ private:
+  const Table<T>& x_;
+  std::vector<T> copy_;
+};
+
 // f(a value of the type of the items)
 template <class F>
 auto by_float(const py::array& x, F&& f) {
@@ -139,24 +167,29 @@ auto by_number(const py::array& x, F&& f) {
 bool each(int kind, const py::array& x, const py::array& a, const py::array& b, const py::array& out, int check, bool stream) {
   return by_float(x, [&](auto type) {
     using T = decltype(type);
-    const T *from = solid<T>(x, 2), *first = solid<T>(a, 1), *second = solid<T>(b, 1);
+    const Table<T> from(x);
+    const T *first = solid<T>(a, 1), *second = solid<T>(b, 1);
     T* const to = writable<T>(out, 2);
-    const i64 n = x.shape(0), m = x.shape(1);
-    require(out.shape(0) == n && out.shape(1) == m && a.shape(0) == m && b.shape(0) == m && m > 0);
+    const i64 n = from.n, m = from.m;
+    require(x.ndim() == 2 && out.shape(0) == n && out.shape(1) == m && a.shape(0) == m && b.shape(0) == m && m > 0);
     py::gil_scoped_release free;
     // Several rows at once, so that short rows fill the registers too.
-    const i64 most = 512, tile = std::max<i64>(1, most / m) * m;
+    const i64 most = 512, rows = std::max<i64>(1, most / m), tile = rows * m;
     std::vector<T> as(static_cast<std::size_t>(tile)), bs(static_cast<std::size_t>(tile));
     for (i64 i = 0; i < tile; ++i) as[i] = first[i % m], bs[i] = second[i % m];
     Out<T> writer(to, static_cast<std::size_t>(most), stream);
     const Flags flags(kWarned);
-    for (i64 at = 0, k = 0; at < n * m;) {
-      const i64 size = std::min({most, tile - k, n * m - at});
-      if (!float_loops<T>().each(static_cast<Each>(kind), from + at, as.data() + k, bs.data() + k, writer.take(), size, check))
-        return false;
-      writer.give(static_cast<std::size_t>(size));
-      at += size;
-      k = k + size == tile ? 0 : k + size;
+    Rows<T> source(from);
+    source.hold(rows);
+    for (i64 at = 0; at < n; at += rows) {
+      const i64 items = std::min(rows, n - at) * m;
+      const T* const some = source.at(at, std::min(rows, n - at));
+      for (i64 k = 0; k < items; k += most) {
+        const i64 size = std::min(most, items - k);
+        if (!float_loops<T>().each(static_cast<Each>(kind), some + k, as.data() + k, bs.data() + k, writer.take(), size, check))
+          return false;
+        writer.give(static_cast<std::size_t>(size));
+      }
     }
     writer.close();
     return flags.clean();
@@ -196,11 +229,11 @@ bool normalize(const py::array& x, const py::array& squares, const py::array& ou
 bool products(const py::array& x, const py::array& runs, bool bias, const py::array& out, bool stream) {
   return by_float(x, [&](auto type) {
     using T = decltype(type);
-    const T* from = solid<T>(x, 2);
+    const Table<T> table(x);
     T* const to = writable<T>(out, 2);
     const i64* numbers = solid<i64>(runs, 2);
     const i64 n = x.shape(0), m = x.shape(1), width = out.shape(1), lead = bias ? 1 : 0;
-    require(out.shape(0) == n && runs.shape(1) == 4 && width >= m + lead);
+    require(x.ndim() == 2 && out.shape(0) == n && runs.shape(1) == 4 && width >= m + lead);
     std::vector<Run> list(static_cast<std::size_t>(runs.shape(0)));
     for (Run& r : list) {
       r = {numbers[0], numbers[1], numbers[2], numbers[3]};
@@ -210,11 +243,14 @@ bool products(const py::array& x, const py::array& runs, bool bias, const py::ar
     py::gil_scoped_release free;
     const i64 rows = std::max<i64>(1, 1024 / width);
     Out<T> writer(to, static_cast<std::size_t>(rows * width), stream);
+    Rows<T> source(table);
+    source.hold(rows);
     const Flags flags(kWarned);
-    for (i64 at = 0; at < n;) {
+    for (i64 at = 0; at < n; at += rows) {
       T* row = writer.take();
       const i64 size = std::min(rows, n - at);
-      for (i64 i = 0; i < size; ++i, ++at, from += m, row += width) {
+      const T* from = source.at(at, size);
+      for (i64 i = 0; i < size; ++i, from += m, row += width) {
         if (bias) row[0] = T{1};
         std::memcpy(row + lead, from, static_cast<std::size_t>(m) * sizeof(T));
         if (!float_loops<T>().products(from, row, m, list.data(), static_cast<i64>(list.size()))) return false;
@@ -232,11 +268,12 @@ bool products(const py::array& x, const py::array& runs, bool bias, const py::ar
 // the row of `below` or `above`.
 bool splines(const py::array& x, const py::array& knots, int degree, const py::array& below, const py::array& above,
              const py::array& out, bool stream) {
-  const double *from = solid<double>(x, 2), *t = solid<double>(knots, 2);
+  const Table<double> from(x);
+  const double* const t = solid<double>(knots, 2);
   const double *low = solid<double>(below, 2), *high = solid<double>(above, 2);
   double* const to = writable<double>(out, 2);
-  const i64 n = x.shape(0), m = x.shape(1), count = knots.shape(1), width = count - degree - 1;
-  require(degree >= 0 && degree <= kMostDegree && width > degree && knots.shape(0) == m && out.shape(0) == n);
+  const i64 n = from.n, m = from.m, count = knots.shape(1), width = count - degree - 1;
+  require(x.ndim() == 2 && degree >= 0 && degree <= kMostDegree && width > degree && knots.shape(0) == m && out.shape(0) == n);
   require(out.shape(1) == m * width && below.shape(0) == m && below.shape(1) == width && above.shape(0) == m && above.shape(1) == width);
   py::gil_scoped_release free;
   // A block of the result is put together in the second cache.
@@ -251,8 +288,9 @@ bool splines(const py::array& x, const py::array& knots, int degree, const py::a
     std::fill_n(block, size * m * width, 0.0);
     for (i64 j = 0; j < m; ++j) {
       const double *const own = t + j * count, first = own[degree], last = own[width];
+      const double* const column = from.data + at * from.row + j * from.column;
       for (i64 i = 0; i < kStrip; ++i) {
-        const double v = from[(at + std::min(i, size - 1)) * m + j];
+        const double v = column[std::min(i, size - 1) * from.row];
         if (!(std::fabs(v) <= std::numeric_limits<double>::max())) return false;
         const bool inside = first <= v && v <= last;
         values[i] = inside ? v : first;
@@ -313,9 +351,9 @@ bool predict(const Trees& trees, const py::array& x, int vote, int check, double
              const py::array& out) {
   return by_float(x, [&](auto type) {
     using T = decltype(type);
-    const T* const from = solid<T>(x, 2);
+    const Table<T> from(x);
     double* const to = writable<double>(out, 2);
-    const i64 n = x.shape(0), m = x.shape(1);
+    const i64 n = from.n, m = from.m;
     const Vote how = static_cast<Vote>(vote);
     const i64 outputs = out.shape(1);
     require(out.shape(0) == n && outputs > 0 && trees.columns() <= m && m > 0);
@@ -323,7 +361,15 @@ bool predict(const Trees& trees, const py::array& x, int vote, int check, double
     require((how != Vote::columns && how != Vote::scaled) || trees.width() == 1);
     py::gil_scoped_release free;
     const Flags flags(FE_OVERFLOW);
-    return trees.predict(loops(), from, n, m, how, check, scale, divisor, to, outputs) && flags.clean();
+    Rows<T> source(from);
+    if (source.solid()) return trees.predict(loops(), from.data, n, m, how, check, scale, divisor, to, outputs) && flags.clean();
+    constexpr i64 kSome = 1024;
+    source.hold(kSome);
+    for (i64 at = 0; at < n; at += kSome) {
+      const i64 size = std::min(kSome, n - at);
+      if (!trees.predict(loops(), source.at(at, size), size, m, how, check, scale, divisor, to + at * outputs, outputs)) return false;
+    }
+    return flags.clean();
   });
 }
 
@@ -703,9 +749,9 @@ py::object count_values(const py::array& x) {
 bool bins(const py::array& x, const std::vector<py::array>& edges, const std::optional<py::array>& first, const py::array& out, bool stream) {
   return by_float(x, [&](auto type) {
     using T = decltype(type);
-    const T* const from = solid<T>(x, 2);
-    const i64 n = x.shape(0), m = x.shape(1);
-    require(static_cast<i64>(edges.size()) == m && m > 0);
+    const Table<T> from(x);
+    const i64 n = from.n, m = from.m;
+    require(x.ndim() == 2 && static_cast<i64>(edges.size()) == m && m > 0);
     std::vector<const T*> lists;
     std::vector<i64> counts;
     for (const py::array& e : edges) {
@@ -721,9 +767,10 @@ bool bins(const py::array& x, const std::vector<py::array>& edges, const std::op
         const i64 size = std::min(kStrip, n - at);
         V* const block = writer.take();
         for (i64 j = 0; j < m; ++j) {
+          const T* const column = from.data + at * from.row + j * from.column;
           bool finite = true;
           for (i64 i = 0; i < size; ++i) {
-            values[i] = from[(at + i) * m + j];
+            values[i] = column[i * from.row];
             finite &= std::fabs(values[i]) <= std::numeric_limits<T>::max();
           }
           if (!finite) return false;
@@ -759,22 +806,76 @@ bool bins(const py::array& x, const std::vector<py::array>& edges, const std::op
 // out[c, i] = prior[c] + (start[c] - 0.5 * distance from the mean of class c)
 bool likelihoods(const py::array& x, const py::array& means, const py::array& variances, const py::array& start,
                  const py::array& prior, const py::array& out) {
-  const double *from = solid<double>(x, 2), *mean = solid<double>(means, 2), *variance = solid<double>(variances, 2);
+  const Table<double> from(x);
+  const double *mean = solid<double>(means, 2), *variance = solid<double>(variances, 2);
   const double *begin = solid<double>(start, 1), *known = solid<double>(prior, 1);
   const Table<double> to(out);
-  const i64 n = x.shape(0), m = x.shape(1), classes = means.shape(0);
-  require(means.shape(1) == m && variances.shape(0) == classes && variances.shape(1) == m && start.shape(0) == classes);
+  const i64 n = from.n, m = from.m, classes = means.shape(0);
+  require(x.ndim() == 2 && means.shape(1) == m && variances.shape(0) == classes && variances.shape(1) == m && start.shape(0) == classes);
   require(prior.shape(0) == classes && to.n == classes && to.m == n && (to.column == 1 || n < 2) && out.writeable());
   double* const place = const_cast<double*>(to.data);
   py::gil_scoped_release free;
   const Flags flags(kWarned);
-  for (i64 i = 0; i < n; ++i)
+  Rows<double> source(from);
+  source.hold(1);
+  for (i64 i = 0; i < n; ++i) {
+    const double* const row = source.at(i, 1);
     for (i64 c = 0; c < classes; ++c) {
-      const double half = 0.5 * loops().distance(from + i * m, mean + c * m, variance + c * m, m);
+      const double half = 0.5 * loops().distance(row, mean + c * m, variance + c * m, m);
       const double rest = begin[c] - half;
       place[c * to.row + i] = known[c] + rest;
     }
+  }
   return flags.clean();
+}
+
+// A copy column by column, to sort. False for values that need care: infinite,
+// and zeros with a sign, which have no order among zeros.
+bool columns(const py::array& x, const py::array& out, bool stream) {
+  return by_float(x, [&](auto type) {
+    using T = decltype(type);
+    const Table<T> from(x), to(out);
+    require(to.n == from.n && to.m == from.m && (to.row == 1 || to.n < 2) && out.writeable());
+    T* const start = const_cast<T*>(to.data);
+    py::gil_scoped_release free;
+    std::vector<Out<T>> writers(static_cast<std::size_t>(from.m));
+    for (i64 j = 0; j < from.m; ++j) writers[j].open(start + j * to.column, kStrip, stream);
+    for (i64 at = 0; at < from.n; at += kStrip) {
+      const i64 size = std::min(kStrip, from.n - at);
+      for (i64 j = 0; j < from.m; ++j) {
+        const T* const column = from.data + at * from.row + j * from.column;
+        T* const place = writers[j].take();
+        int odd = 0;
+        for (i64 i = 0; i < size; ++i) {
+          const T v = column[i * from.row];
+          odd |= std::isinf(v) | (v == T{0} && std::signbit(v));
+          place[i] = v;
+        }
+        if (odd) return false;
+        writers[j].give(static_cast<std::size_t>(size));
+      }
+    }
+    for (auto& writer : writers) writer.close();
+    return true;
+  });
+}
+
+// Whether all values are finite, or, with `gaps`, finite or NaN.
+bool ordinary(const py::array& x, bool gaps) {
+  return by_float(x, [&](auto type) {
+    using T = decltype(type);
+    const Table<T> from(x);
+    py::gil_scoped_release free;
+    Rows<T> source(from);
+    const i64 rows = std::max<i64>(1, 1024 / std::max<i64>(1, from.m));
+    source.hold(rows);
+    for (i64 at = 0; at < from.n; at += rows) {
+      const i64 size = std::min(rows, from.n - at) * from.m;
+      const T* const some = source.at(at, std::min(rows, from.n - at));
+      if (!float_loops<T>().ordinary(some, size, gaps ? kNoInfinity : kFinite)) return false;
+    }
+    return true;
+  });
 }
 
 void ones(const py::array& out, bool stream) {
@@ -805,6 +906,8 @@ PYBIND11_MODULE(_core, m) {
   m.def("count_values", &count_values);
   m.def("bins", &bins);
   m.def("likelihoods", &likelihoods);
+  m.def("columns", &columns);
+  m.def("ordinary", &ordinary);
   m.def("ones", &ones);
   py::class_<Trees>(m, "Trees").def(py::init<i64>()).def("add", &add_tree).def("predict", &predict);
   py::class_<Encoder>(m, "Encoder")
