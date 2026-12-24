@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import copy
 import functools
-import warnings
 from numbers import Integral
 
 import numpy as np
 from scipy import stats
-from scipy.special import boxcox
 from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import KBinsDiscretizer, OneHotEncoder, PowerTransformer, QuantileTransformer, RobustScaler, StandardScaler
-from sklearn.preprocessing._data import _handle_zeros_in_scale, _is_constant_feature
+from sklearn.preprocessing import KBinsDiscretizer, OneHotEncoder, QuantileTransformer, RobustScaler
+from sklearn.preprocessing._data import _handle_zeros_in_scale
 from sklearn.utils import check_random_state, resample
 
 from . import _core, _kernels
@@ -297,53 +295,3 @@ def _fit(self, original, X, args, kwargs) -> bool:
     if changed:
         _add_encoder(self, X)
     return True
-
-
-def power_fit(original):
-    """PowerTransformer._fit with the search for the lambdas on threads. Mean,
-    variance and scaler see all columns: their sums depend on the shape."""
-
-    @functools.wraps(original)
-    def _fit(self, X, y=None, force_transform=False):
-        if type(self) is PowerTransformer and splits(self, X):
-            with warnings.catch_warnings():
-                warnings.simplefilter("error")
-                try:
-                    found = _power(self, X, force_transform)
-                except Exception:
-                    found = None  # scikit-learn has its own words for it
-            if found is not None:
-                return found
-        return original(self, X, y, force_transform=force_transform)
-
-    return _fit
-
-
-def _power(self, X, force_transform):
-    X = self._check_input(X, in_fit=True, check_positive=True)
-    mean = np.mean(X, axis=0, dtype=np.float64)
-    var = np.var(X, axis=0, dtype=np.float64)
-    box_cox = self.method == "box-cox"
-    optimize = self._box_cox_optimize if box_cox else self._yeo_johnson_optimize
-    transform = boxcox if box_cox else stats.yeojohnson
-    lambdas = np.empty(X.shape[1], dtype=X.dtype)
-
-    def job(lo, hi):
-        with np.errstate(invalid="ignore"):
-            for i in range(lo, hi):
-                if not box_cox and _is_constant_feature(var[i], mean[i], X.shape[0]):
-                    lambdas[i] = 1.0
-                    continue
-                lambdas[i] = optimize(X[:, i])
-                if self.standardize or force_transform:
-                    X[:, i] = transform(X[:, i], lambdas[i])
-
-    if pieces(job, X.shape[1]) is None:
-        return None
-    self.lambdas_ = lambdas
-    if self.standardize:
-        self._scaler = StandardScaler(copy=False).set_output(transform="default")
-        if force_transform:
-            return self._scaler.fit_transform(X)
-        self._scaler.fit(X)
-    return X

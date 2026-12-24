@@ -9,6 +9,7 @@ namespace turbosk {
 namespace {
 
 constexpr i64 kRows = 64, kTogether = 8;
+constexpr int kFlat = 6;
 
 template <class T>
 T item(const char* at) {
@@ -31,16 +32,23 @@ bool Trees::add(const Source& tree) {
   values_.resize(static_cast<std::size_t>((root + tree.count) * width_));
   roots_.push_back(root);
   // From the top, brothers side by side and what is below the left one next.
-  std::vector<std::pair<i64, i64>> open{{0, root}};
+  struct Open {
+    i64 from, to;
+    int depth;
+  };
+  std::vector<Open> open{{0, root, 0}};
+  int nearest = std::numeric_limits<int>::max(), farthest = 0;
   i64 end = root + 1;
   while (!open.empty()) {
-    const auto [from, to] = open.back();
+    const auto [from, to, depth] = open.back();
     open.pop_back();
     if (from < 0 || from >= tree.count) return false;
     const i64 left = item<i64>(tree.left + from * tree.left_step), right = item<i64>(tree.right + from * tree.right_step);
     Node& node = nodes_[static_cast<std::size_t>(to)];
     std::copy_n(tree.values + from * width_, width_, values_.begin() + to * width_);
     if (left < 0) {  // the way never leaves a leaf again
+      nearest = std::min(nearest, depth);
+      farthest = std::max(farthest, depth);
       node = {std::numeric_limits<float>::infinity(), 0, static_cast<i32>(to), 1};
       continue;
     }
@@ -51,17 +59,22 @@ bool Trees::add(const Source& tree) {
     columns_ = std::max(columns_, feature + 1);
     node = {not_above(item<double>(tree.threshold + from * tree.threshold_step)), static_cast<i32>(feature),
             static_cast<i32>(end), tree.missing && item<unsigned char>(tree.missing + from * tree.missing_step) ? 1 : 0};
-    open.emplace_back(right, end + 1);
-    open.emplace_back(left, end);
+    open.push_back({right, end + 1, depth + 1});
+    open.push_back({left, end, depth + 1});
     end += 2;
   }
+  flat_.push_back(farthest <= kFlat);
+  sure_.push_back(farthest <= kFlat ? farthest : nearest);
   return true;
 }
 
 // Some rows take their steps in turns: while one waits for memory, the
 // processor works on the others.
-void Trees::leaves(const float* x, i64 n, i64 m, bool missing, i64 root, i32* found) const {
+void Trees::leaves(const float* x, i64 n, i64 m, bool missing, std::size_t tree, i32* found) const {
   const Node* const nodes = nodes_.data();
+  const i64 root = roots_[tree];
+  const int sure = sure_[tree];
+  const bool flat = flat_[tree] != 0;
   for (i64 at = 0; at < n; at += kTogether) {
     const float* rows = x + at * m;
     const i64 count = std::min(kTogether, n - at);
@@ -69,7 +82,13 @@ void Trees::leaves(const float* x, i64 n, i64 m, bool missing, i64 root, i32* fo
     std::fill_n(places, kTogether, static_cast<i32>(root));
     i32 moved;
     if (count == kTogether && !missing) {
-      do {
+      for (int step = 0; step < sure; ++step) {
+        for (i64 i = 0; i < kTogether; ++i) {
+          const Node& node = nodes[places[i]];
+          places[i] = node.left + (rows[i * m + node.feature] > node.threshold);
+        }
+      }
+      if (!flat) do {
         moved = 0;
         for (i64 i = 0; i < kTogether; ++i) {
           const Node& node = nodes[places[i]];
@@ -112,7 +131,7 @@ bool Trees::predict(const Loops& loops, const T* x, i64 n, i64 m, Vote vote, int
     const bool missing = check != kFinite && !loops.f.to_float(rows.data(), rows.data(), size * m, kFinite);
     if (vote == Vote::add) std::fill_n(out, size * outputs, 0.0);
     for (i64 t = 0; t < count; ++t) {
-      leaves(rows.data(), size, m, missing, roots_[static_cast<std::size_t>(t)], found);
+      leaves(rows.data(), size, m, missing, static_cast<std::size_t>(t), found);
       const double* const values = values_.data();
       switch (vote) {
         case Vote::assign:

@@ -4,6 +4,9 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <numpy/ndarraytypes.h>
+#include <numpy/ufuncobject.h>
+
 #include <algorithm>
 #include <cfenv>
 #include <cmath>
@@ -315,6 +318,87 @@ bool splines(const py::array& x, const py::array& knots, int degree, const py::a
       }
     }
     writer.give(static_cast<std::size_t>(size * m * width));
+  }
+  writer.close();
+  return flags.clean();
+}
+
+// ---- The Yeo-Johnson transform ----------------------------------------------
+
+// The loop of a numpy function from double to double, to call without the GIL:
+// its values depend on the processor, so they have to come from numpy.
+class Function {
+ public:
+  explicit Function(const py::object& ufunc) {
+    require(std::strcmp(Py_TYPE(ufunc.ptr())->tp_name, "numpy.ufunc") == 0);
+    const auto* u = reinterpret_cast<const PyUFuncObject*>(ufunc.ptr());
+    require(u->nin == 1 && u->nout == 1);
+    for (int k = 0; k < u->ntypes && !loop_; ++k)
+      if (u->types[2 * k] == NPY_DOUBLE && u->types[2 * k + 1] == NPY_DOUBLE) {
+        loop_ = u->functions[k];
+        data_ = const_cast<void*>(u->data ? u->data[k] : nullptr);
+      }
+    require(loop_ != nullptr);
+  }
+  void operator()(const double* x, double* out, i64 n) const {
+    char* args[2] = {const_cast<char*>(reinterpret_cast<const char*>(x)), reinterpret_cast<char*>(out)};
+    const npy_intp count = n, steps[2] = {sizeof(double), sizeof(double)};
+    loop_(args, &count, steps, data_);
+  }
+
+ private:
+  PyUFuncGenericFunction loop_ = nullptr;
+  void* data_ = nullptr;
+};
+
+// expm1(p * log1p(|x|)) / p with p = lambda from 0 on, and
+// -expm1(p * log1p(|x|)) / p with p = 2 - lambda below.
+void power_strip(const double* x, const double* logs, double lambda, const Function& expm1, double* out, i64 n) {
+  double inner[kStrip];
+  const double other = 2 - lambda;
+  for (i64 i = 0; i < n; ++i) inner[i] = (x[i] >= 0 ? lambda : other) * logs[i];
+  expm1(inner, inner, n);
+  for (i64 i = 0; i < n; ++i) out[i] = (x[i] >= 0 ? inner[i] : -inner[i]) / (x[i] >= 0 ? lambda : other);
+}
+
+bool power_line(const py::array& x, const py::array& logs, double lambda, const py::object& expm1, const py::array& out) {
+  const double *from = solid<double>(x, 1), *known = solid<double>(logs, 1);
+  double* const to = writable<double>(out, 1);
+  const i64 n = x.shape(0);
+  require(logs.shape(0) == n && out.shape(0) == n);
+  const Function function(expm1);
+  py::gil_scoped_release free;
+  const Flags flags(kWarned);
+  for (i64 at = 0; at < n; at += kStrip) power_strip(from + at, known + at, lambda, function, to + at, std::min(kStrip, n - at));
+  return flags.clean();
+}
+
+// The transform of each column, then (y - center) / scale.
+bool power(const py::array& x, const py::array& lambdas, const py::array& center, const py::array& scale, const py::object& log1p,
+           const py::object& expm1, const py::array& out, bool stream) {
+  const Table<double> from(x);
+  const double *lambda = solid<double>(lambdas, 1), *middle = solid<double>(center, 1), *width = solid<double>(scale, 1);
+  double* const to = writable<double>(out, 2);
+  const i64 n = from.n, m = from.m;
+  require(x.ndim() == 2 && out.shape(0) == n && out.shape(1) == m && lambdas.shape(0) == m && center.shape(0) == m && scale.shape(0) == m);
+  const Function logarithm(log1p), exponential(expm1);
+  py::gil_scoped_release free;
+  Out<double> writer(to, static_cast<std::size_t>(kStrip * m), stream);
+  double values[kStrip], logs[kStrip];
+  const Flags flags(kWarned);
+  for (i64 at = 0; at < n; at += kStrip) {
+    const i64 size = std::min(kStrip, n - at);
+    double* const block = writer.take();
+    for (i64 j = 0; j < m; ++j) {
+      const double* const column = from.data + at * from.row + j * from.column;
+      for (i64 i = 0; i < size; ++i) values[i] = column[i * from.row];
+      if (!loops().d.ordinary(values, size, kFinite)) return false;
+      for (i64 i = 0; i < size; ++i) logs[i] = values[i] >= 0 ? values[i] : -values[i];
+      logarithm(logs, logs, size);
+      power_strip(values, logs, lambda[j], exponential, values, size);
+      for (i64 i = 0; i < size; ++i) block[i * m + j] = (values[i] - middle[j]) / width[j];
+    }
+    writer.give(static_cast<std::size_t>(size * m));
   }
   writer.close();
   return flags.clean();
@@ -906,6 +990,8 @@ PYBIND11_MODULE(_core, m) {
   m.def("count_values", &count_values);
   m.def("bins", &bins);
   m.def("likelihoods", &likelihoods);
+  m.def("power", &power);
+  m.def("power_line", &power_line);
   m.def("columns", &columns);
   m.def("ordinary", &ordinary);
   m.def("ones", &ones);

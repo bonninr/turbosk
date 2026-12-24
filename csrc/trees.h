@@ -46,12 +46,14 @@ class Trees {
                double* out, i64 outputs) const;
 
  private:
-  void leaves(const float* x, i64 n, i64 m, bool missing, i64 root, i32* found) const;
+  void leaves(const float* x, i64 n, i64 m, bool missing, std::size_t tree, i32* found) const;
 
   i64 width_, columns_ = 0;
   std::vector<Node> nodes_;
   std::vector<double> values_;
   std::vector<i64> roots_;
+  std::vector<int> sure_;  // steps in each tree that need no look at whether they still lead on
+  std::vector<char> flat_;  // whether no way in the tree is longer than that
 };
 
 }  // namespace turbosk

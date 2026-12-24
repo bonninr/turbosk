@@ -17,6 +17,7 @@ import sklearn.metrics._ranking as _ranking
 import sklearn.preprocessing._encoders as _encoders
 import sklearn.preprocessing._target_encoder as _target
 import sklearn.utils._encode as _values
+from scipy.stats import _morestats
 from sklearn import ensemble, tree
 from sklearn.ensemble._gb import BaseGradientBoosting
 from sklearn.impute import SimpleImputer
@@ -41,9 +42,9 @@ from sklearn.preprocessing import (
 import turbonum
 from turbonum import set_threads, split, threads
 
-from . import _encode, _kernels
+from . import _encode, _kernels, _power
 from ._calls import by_rows, in_place
-from ._fit import by_columns, power_fit
+from ._fit import by_columns
 
 __version__ = "0.1.0"
 __all__ = ["install", "installed", "set_threads", "threads", "uninstall"]
@@ -89,11 +90,13 @@ METHODS = {
 _COPYING = (Binarizer, MaxAbsScaler, MinMaxScaler, Normalizer, RobustScaler, StandardScaler)
 # Steps inside of scikit-learn, by the modules that hold them.
 _STEPS = (
-    (PowerTransformer, "_fit", power_fit),
+    (PowerTransformer, "_fit", _power.power_fit),
     (_encoders._BaseEncoder, "_fit", _encode.encoder_fit),
     (_encoders._BaseEncoder, "_transform", _encode.encoder_transform),
     (_target, "_fit_encoding_fast", _encode.target_means),
     (_target, "_fit_encoding_fast_auto_smooth", _encode.target_means),
+    (TargetEncoder, "_transform_X_ordinal", _encode.target_values),
+    (_morestats, "yeojohnson_llf", _power.likelihood),
     (_encoders, "_encode", _encode.encode),
     (_values, "_encode", _encode.encode),
     (_values, "_map_to_integer", _encode.map_to_integer),

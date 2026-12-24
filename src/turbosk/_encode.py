@@ -111,6 +111,23 @@ def target_means(original):
     return encodings
 
 
+def target_values(original):
+    """TargetEncoder._transform_X_ordinal, which writes column by column."""
+
+    @functools.wraps(original)
+    def _transform_X_ordinal(self, X_out, X_ordinal, X_unknown_mask, row_indices, encodings, target_mean):
+        def job(lo, hi):
+            some = slice(None), slice(lo, hi)
+            original(self, X_out[some], X_ordinal[some], X_unknown_mask[some], row_indices, encodings[lo:hi], target_mean)
+
+        if type(self) is TargetEncoder and self.target_type_ != "multiclass" and X_ordinal.size >= MIN_ITEMS and ours():
+            if len(encodings) == X_ordinal.shape[1] and pieces(job, len(encodings)) is not None:
+                return
+        original(self, X_out, X_ordinal, X_unknown_mask, row_indices, encodings, target_mean)
+
+    return _transform_X_ordinal
+
+
 def encode(original):
     """The place of each value among the categories."""
 
