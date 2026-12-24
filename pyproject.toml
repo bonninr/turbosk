@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "turbosk"
+version = "0.1.0"
+description = "Runs scikit-learn preprocessing and tree predictions on all cores, with the same results"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["scikit-learn>=1.10,<1.11", "turbonum>=0.1.0"]
+
+[project.optional-dependencies]
+test = ["pytest", "pandas>=3"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/turbosk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
