@@ -3,7 +3,6 @@ thread runs scikit-learn's own method on some of the rows."""
 from __future__ import annotations
 
 import functools
-import platform
 import threading
 
 import numpy as np
@@ -110,13 +109,10 @@ def _one_by_one(estimator) -> bool:
     return all(type(e) in TREES for e in (members.ravel() if isinstance(members, np.ndarray) else members))
 
 
-def _fits(estimator, cls, X, kwargs) -> bool:
-    if not is_table(X) or type(estimator) is not cls or not set(kwargs) <= {"check_input", "n_neighbors", "return_distance"}:
-        return False
-    if hasattr(estimator, "_fit_method"):  # neighbours
-        if len(X) < MIN_QUERIES or estimator._fit_method not in ("kd_tree", "ball_tree") or callable(estimator.metric):
-            return False
-    elif X.size * max(1, len(getattr(estimator, "estimators_", ())) // 8) < MIN_ITEMS:
+def plain(estimator, cls, X) -> bool:
+    """Whether the call is an ordinary one: X an array of numbers, the result
+    another array, and the cores free."""
+    if not is_table(X) or type(estimator) is not cls:
         return False
     if getattr(estimator, "encode", "") == "onehot-dense" or (cls is OneHotEncoder and not estimator.sparse_output):
         return False  # nearly all of the time goes to writing the large result
@@ -127,15 +123,30 @@ def _fits(estimator, cls, X, kwargs) -> bool:
     return ours() and get_config()["transform_output"] == "default" and _one_by_one(estimator)
 
 
-def by_rows(cls, original):
+def _fits(estimator, cls, X, kwargs) -> bool:
+    if not is_table(X) or type(estimator) is not cls or not set(kwargs) <= {"check_input", "n_neighbors", "return_distance"}:
+        return False
+    if hasattr(estimator, "_fit_method"):  # neighbours
+        if len(X) < MIN_QUERIES or estimator._fit_method not in ("kd_tree", "ball_tree") or callable(estimator.metric):
+            return False
+    elif X.size * max(1, len(getattr(estimator, "estimators_", ())) // 8) < MIN_ITEMS:
+        return False
+    return plain(estimator, cls, X)
+
+
+def by_rows(cls, original, prepare=lambda estimator, X: {}):
+    """`prepare` gives attributes that the threads share."""
+
     @functools.wraps(original)
     def method(self, *args, **kwargs):
         X, args, kwargs = first(args, kwargs)
         if len(args) == 1 and _fits(self, cls, X, kwargs):
+            shared = prepare(self, X)
 
             def job(lo, hi):
                 # KBinsDiscretizer changes its encoder for the time of a call.
                 own = shell(self, _encoder=shell(self._encoder)) if hasattr(self, "_encoder") else self
+                own = shell(self, **shared) if shared else own
                 return original(own, X[lo:hi], **kwargs)
 
             found = pieces(job, len(X))
@@ -145,24 +156,6 @@ def by_rows(cls, original):
         return original(self, *args, **kwargs)
 
     return method
-
-
-def predict_stages(original):
-    """The trees of gradient boosting added up, in the threads of a split call:
-    scikit-learn holds the interpreter's lock here, but not in tree_.predict."""
-
-    @functools.wraps(original)
-    def predict_stages(estimators, X, scale, out):
-        # Elsewhere a compiler may join the multiplication and the addition.
-        known = platform.machine().lower() in ("amd64", "x86_64") and not sparse.issparse(X)
-        # Without the check for NaN, the two would send it different ways.
-        if not known or not split.in_worker() or get_config()["assume_finite"]:
-            return original(estimators, X, scale, out)
-        for stage in estimators:
-            for k, tree in enumerate(stage):
-                out[:, k] += scale * tree.tree_.predict(X).ravel()
-
-    return predict_stages
 
 
 def in_place(cls, original):

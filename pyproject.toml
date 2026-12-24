@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["scikit-build-core>=0.10", "pybind11>=2.13"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "turbosk"
@@ -13,8 +13,12 @@ dependencies = ["scikit-learn>=1.10,<1.11", "turbonum>=0.2.0"]
 [project.optional-dependencies]
 test = ["pytest", "pandas>=3"]
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/turbosk"]
+[tool.scikit-build]
+wheel.packages = ["src/turbosk"]
+
+# The C++ runtime goes into the module: nothing to install next to it.
+[tool.scikit-build.cmake.define]
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -4,18 +4,21 @@
     turbosk.install()
 
 Programs stay as they are. The methods in METHODS treat the rows or the columns
-of X one by one, so each thread runs scikit-learn's own code on some of them
-and the values are the same bit for bit. Small, sparse and pandas inputs,
-subclasses and everything not listed go to scikit-learn untouched.
+of X one by one, so threads share them out. Common cases run in loops of
+turbosk's own, which do the arithmetic of scikit-learn in its order; for the
+others each thread runs scikit-learn's own code. The values are the same bit for
+bit. Sparse and pandas inputs, subclasses and everything not listed go to
+scikit-learn untouched.
 """
 from __future__ import annotations
 
-import sklearn.ensemble._gb as _boosting
+import sklearn.metrics._classification as _classification
 import sklearn.metrics._ranking as _ranking
 import sklearn.preprocessing._encoders as _encoders
 import sklearn.preprocessing._target_encoder as _target
 import sklearn.utils._encode as _values
 from sklearn import ensemble, tree
+from sklearn.ensemble._gb import BaseGradientBoosting
 from sklearn.impute import SimpleImputer
 from sklearn.naive_bayes import GaussianNB
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor, NearestNeighbors
@@ -38,8 +41,8 @@ from sklearn.preprocessing import (
 import turbonum
 from turbonum import set_threads, split, threads
 
-from . import _encode
-from ._calls import MIN_ITEMS, by_rows, in_place, predict_stages
+from . import _encode, _kernels
+from ._calls import by_rows, in_place
 from ._fit import by_columns, power_fit
 
 __version__ = "0.1.0"
@@ -94,7 +97,9 @@ _STEPS = (
     (_encoders, "_encode", _encode.encode),
     (_values, "_encode", _encode.encode),
     (_values, "_map_to_integer", _encode.map_to_integer),
-    (_boosting, "predict_stages", predict_stages),
+    (BaseGradientBoosting, "_raw_predict", _kernels.raw_predict),
+    (GaussianNB, "_joint_log_likelihood", _kernels.likelihood),
+    (_classification, "multilabel_confusion_matrix", _encode.confusion_matrices),
     (_ranking, "_average_binary_score", _encode.class_scores),
 )
 
@@ -110,7 +115,12 @@ def _replace(owner, name, new):
 def _faster(cls, name):
     if name == "fit":
         return by_columns(cls, getattr(cls, name))
-    return (in_place if cls in _COPYING else by_rows)(cls, getattr(cls, name))
+    original = getattr(cls, name)
+    shared = in_place(cls, original) if cls in _COPYING else by_rows(cls, original, _kernels.arranged)
+    kernel = _kernels.KERNELS.get(cls, {}).get(name)
+    if name == "transform" and cls in _kernels.ENCODERS:
+        kernel = _kernels.ENCODERS[cls](original)
+    return _kernels.by_kernel(cls, kernel, shared) if kernel else shared
 
 
 def install() -> None:

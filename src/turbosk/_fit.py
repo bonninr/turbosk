@@ -15,6 +15,7 @@ from sklearn.preprocessing import KBinsDiscretizer, OneHotEncoder, PowerTransfor
 from sklearn.preprocessing._data import _is_constant_feature
 from sklearn.utils import check_random_state
 
+from . import _kernels
 from ._calls import MIN_ITEMS, first, is_table, ours, pieces
 
 # The attributes with an entry per column, and the axis of the columns.
@@ -76,7 +77,30 @@ def by_columns(cls, original):
     return fit
 
 
+def _most_frequent(self, X):
+    """A row with the most frequent value of each column, which leads to the
+    same statistics, or None."""
+    gap = self.missing_values
+    if self.strategy != "most_frequent" or type(gap) not in (int, float):
+        return None
+    found = _kernels.count_values(X)
+    if found is None:
+        return None
+    row = np.empty((1, X.shape[1]), X.dtype)
+    for j, (values, counts) in enumerate(found):
+        if gap == gap and values[-1] != values[-1]:
+            return None  # NaN is an error then
+        real = (values == values) & (values != gap)
+        # The first of the largest is the smallest value, as in scikit-learn.
+        row[0, j] = values[real][np.argmax(counts[real])] if real.any() else gap
+    return row
+
+
 def _fit(self, original, X, args, kwargs) -> bool:
+    row = _most_frequent(self, X) if type(self) is SimpleImputer else None
+    if row is not None:
+        original(self, row, *args, **kwargs)
+        return True
     changed, seed, encode = {}, getattr(self, "random_state", 0), getattr(self, "encode", None)
     generator = check_random_state(seed) if seed is None or isinstance(seed, np.random.RandomState) else None
     if encode in ("onehot", "onehot-dense"):
