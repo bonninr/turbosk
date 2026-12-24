@@ -12,6 +12,7 @@ scikit-learn untouched.
 """
 from __future__ import annotations
 
+import sklearn.compose._column_transformer as _column_transformer
 import sklearn.metrics._classification as _classification
 import sklearn.metrics._ranking as _ranking
 import sklearn.preprocessing._data as _data
@@ -20,7 +21,7 @@ import sklearn.preprocessing._target_encoder as _target
 import sklearn.utils._encode as _values
 from scipy import optimize
 from sklearn import ensemble, neighbors, tree
-from sklearn.ensemble._gb import BaseGradientBoosting
+from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.naive_bayes import GaussianNB
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor, NearestNeighbors
@@ -41,11 +42,12 @@ from sklearn.preprocessing import (
     TargetEncoder,
 )
 import turbonum
-from turbonum import set_threads, split, threads
+from turbonum import set_threads, threads
 
-from . import _encode, _kernels, _power
+from . import _columns, _compose, _encode, _kernels, _power
 from ._calls import by_rows, in_place, in_turn
 from ._fit import by_columns
+from ._frames import takes_frames
 
 __version__ = "0.1.0"
 __all__ = ["install", "installed", "set_threads", "threads", "uninstall"]
@@ -96,6 +98,10 @@ _STEPS = (
     (_data, "_incremental_mean_and_var", _kernels.first_moments),
     (_encoders._BaseEncoder, "_fit", _encode.encoder_fit),
     (_encoders._BaseEncoder, "_transform", _encode.encoder_transform),
+    (_encoders._BaseEncoder, "_check_X", _columns.checked),
+    (ColumnTransformer, "_call_func_on_transformers", _compose.in_one_scope),
+    (ColumnTransformer, "_hstack", _compose.side_by_side),
+    (_column_transformer, "_safe_indexing", _compose.taken_once),
     (TargetEncoder, "_fit_encodings_all", _encode.target_encodings),
     (TargetEncoder, "fit_transform", _encode.target_fit_transform),
     (_target, "_fit_encoding_fast", _encode.target_means(auto=False)),
@@ -106,7 +112,6 @@ _STEPS = (
     (_values, "_encode", _encode.encode),
     (_values, "_map_to_integer", _encode.map_to_integer),
     *((module, "Parallel", in_turn) for module in (neighbors._base, ensemble._forest, ensemble._bagging, ensemble._iforest)),
-    (BaseGradientBoosting, "_raw_predict", _kernels.raw_predict),
     (GaussianNB, "_joint_log_likelihood", _kernels.likelihood),
     (_classification, "_check_targets", _encode.checked_targets),
     (_classification, "multilabel_confusion_matrix", _encode.confusion_matrices),
@@ -123,14 +128,16 @@ def _replace(owner, name, new):
 
 
 def _faster(cls, name):
-    if name == "fit":
-        return by_columns(cls, getattr(cls, name))
     original = getattr(cls, name)
-    prepare = _kernels.nearest if cls in _NEAR else _kernels.arranged
-    shared = in_place(cls, original) if cls in _COPYING else by_rows(cls, original, prepare)
+    if name == "fit":
+        return takes_frames(cls, name, by_columns(cls, original))
+    prepare = (_kernels.nearest,) if cls in _NEAR else ()
+    shared = in_place(cls, original) if cls in _COPYING else by_rows(cls, original, *prepare)
     make = _kernels.MAKERS.get((cls, name))
     kernel = make(original) if make else _kernels.KERNELS.get(cls, {}).get(name)
-    return _kernels.by_kernel(cls, kernel, shared) if kernel else shared
+    method = _kernels.by_kernel(cls, kernel, shared) if kernel else shared
+    by_column = _columns.transform(original.__wrapped__) if cls in _columns.ENCODERS else None
+    return takes_frames(cls, name, method, by_column)
 
 
 def install() -> None:

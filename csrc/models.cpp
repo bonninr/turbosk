@@ -7,38 +7,35 @@
 namespace turbosk {
 namespace {
 
-struct Column {
-  const char* at;
-  i64 step;
-};
-template <class T>
-Column column_of(const py::array& a, i64 count) {
-  require(holds<T>(a) && a.ndim() == 1 && a.shape(0) == count);
-  return {static_cast<const char*>(a.data()), a.strides(0)};
-}
-
 class Forest {
  public:
-  // A tuple for each tree: the arrays of the tree, its values, the features it
-  // was given or None, and their number.
-  Forest(i64 width, const py::list& members, int threads) : trees_(width) {
+  // A tuple for each tree: its nodes and values as scikit-learn keeps them, the
+  // features it was given or None, and their number. None where a new sum
+  // starts. `offsets` are those of the fields of a node: the children, the
+  // feature, the threshold, and where missing values go.
+  Forest(i64 width, const py::list& members, const std::vector<i64>& offsets, int threads) : trees_(width) {
+    require(offsets.size() == 5);
     for (const py::handle& member : members) {
+      if (member.is_none()) {
+        trees_.part();
+        continue;
+      }
       const auto parts = member.cast<py::tuple>();
-      require(parts.size() == 8);
-      const auto left = parts[0].cast<py::array>(), right = parts[1].cast<py::array>(), feature = parts[2].cast<py::array>();
-      const auto threshold = parts[3].cast<py::array>(), missing = parts[4].cast<py::array>(), values = parts[5].cast<py::array>();
-      const i64 n_features = parts[7].cast<i64>(), count = left.shape(0);
-      const Column l = column_of<i64>(left, count), r = column_of<i64>(right, count), f = column_of<i64>(feature, count);
-      const Column t = column_of<double>(threshold, count), gone = column_of<unsigned char>(missing, count);
-      const double* const v = solid<double>(values, 2);
-      require(values.shape(0) == count && values.shape(1) == width);
+      require(parts.size() == 4);
+      const auto nodes = parts[0].cast<py::array>(), values = parts[1].cast<py::array>();
+      const i64 n_features = parts[3].cast<i64>(), count = nodes.shape(0), step = nodes.strides(0);
+      require(nodes.ndim() == 1);
+      for (std::size_t k = 0; k < 5; ++k) require(offsets[k] >= 0 && offsets[k] + (k < 4 ? 8 : 1) <= nodes.itemsize());
+      require(holds<double>(values) && (values.flags() & py::array::c_style) && values.size() == count * width);
       const i64* chosen = nullptr;
-      if (!parts[6].is_none()) {
-        const auto features = parts[6].cast<py::array>();
+      if (!parts[2].is_none()) {
+        const auto features = parts[2].cast<py::array>();
         chosen = solid<i64>(features, 1);
         require(features.shape(0) == n_features);
       }
-      trees_.add({l.at, r.at, f.at, t.at, gone.at, l.step, r.step, f.step, t.step, gone.step, v, chosen, count, n_features});
+      const char* const at = static_cast<const char*>(nodes.data());
+      trees_.add({at + offsets[0], at + offsets[1], at + offsets[2], at + offsets[3], at + offsets[4], step,
+                  static_cast<const double*>(values.data()), chosen, count, n_features});
     }
     bool built;
     {
@@ -210,6 +207,34 @@ bool likelihoods(const py::array& x, const py::array& means, const py::array& va
     leap = to.row;
   }
   py::gil_scoped_release free;
+  if (n > 1 && m > 1 && !from.solid() && from.upright()) {  // numpy then adds column after column
+    return share(n, kTile, threads, [&](i64 lo, i64 hi) {
+      double* const all = scratch<double>(0, count * (kTile + 1));
+      double* const one = all + count * kTile;
+      const Flags flags(kWarned);
+      for (i64 at = lo; at < hi; at += kTile) {
+        const i64 size = std::min(kTile, hi - at);
+        std::fill_n(all, count * kTile, 0.0);
+        for (i64 j = 0; j < m; ++j) {
+          const double* const own = from.data + j * from.column + at;
+          if (!loops().d.ordinary(own, size, kFinite)) return false;
+          for (i64 c = 0; c < count; ++c) loops().add_distances(own, mean[c * m + j], variance[c * m + j], all + c * kTile, size);
+        }
+        for (i64 c = 0; c < count; ++c)
+          for (i64 i = 0; i < size; ++i) {
+            const double half = 0.5 * all[c * kTile + i];
+            const double rest = begin[c] - half;
+            all[c * kTile + i] = known[c] + rest;
+          }
+        for (i64 i = 0; i < size; ++i) {
+          for (i64 c = 0; c < count; ++c) one[c] = all[c * kTile + i];
+          if (!labels) for (i64 c = 0; c < count; ++c) numbers[c * leap + at + i] = one[c];
+          else if (!Forest::largest(one, 1, count, names, places + at + i)) return false;
+        }
+      }
+      return flags.clean();
+    });
+  }
   return share(n, 32, threads, [&](i64 lo, i64 hi) {
     double* const all = scratch<double>(0, count);
     const Rows<double> source(from, 1, true);
@@ -429,7 +454,7 @@ class Points {
 
 void add_models(py::module_& m) {
   py::class_<Forest>(m, "Forest")
-      .def(py::init<i64, const py::list&, int>())
+      .def(py::init<i64, const py::list&, const std::vector<i64>&, int>())
       .def("predict", &Forest::predict)
       .def("labels", &Forest::labels)
       .def("scores", &Forest::scores)

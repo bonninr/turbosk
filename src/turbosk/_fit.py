@@ -382,6 +382,7 @@ def _in_one(self, original, X) -> bool:
     generator = check_random_state(seed) if seed is None or isinstance(seed, np.random.RandomState) else None
     state = generator and generator.get_state(legacy=False)
     try:
+        self._validate_params()
         found = KERNELS[type(self)](self, original, X)
     except Exception:
         found = None

@@ -37,6 +37,7 @@ from sklearn.preprocessing import (
 )
 
 import turbosk
+from turbonum import split
 from test_parity import _clean, _fitted, check, shared  # noqa: F401
 
 rng = np.random.default_rng(2)
@@ -452,13 +453,13 @@ def test_threads_by_work(monkeypatch):
     """Threads that would only wait for each other are not asked."""
     monkeypatch.undo()
     turbosk.set_threads(8)
-    asked, original = [], turbosk.split.pieces
+    asked, original = [], split.pieces
 
     def pieces(job, ranges):
         asked.append(len(ranges))
         return original(job, ranges)
 
-    monkeypatch.setattr(turbosk.split, "pieces", pieces)
+    monkeypatch.setattr(split, "pieces", pieces)
     clipped = MinMaxScaler(clip=True).fit(X[:, :8])
     dropped = OneHotEncoder(drop="first").fit(np.round(X[:, :8]))
     turbosk.install()

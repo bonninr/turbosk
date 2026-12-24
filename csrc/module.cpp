@@ -114,4 +114,5 @@ PYBIND11_MODULE(_core, m) {
   add_categories(m);
   add_models(m);
   add_order(m);
+  add_tables(m);
 }

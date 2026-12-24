@@ -18,15 +18,18 @@ class Trees {
  public:
   explicit Trees(i64 width) : width_(width) {}
 
-  // The arrays of a tree as scikit-learn keeps them, with steps in bytes.
+  // The nodes of a tree as scikit-learn keeps them, `step` bytes apart.
   struct Source {
     const char *left, *right, *feature, *threshold, *missing;
-    i64 left_step, right_step, feature_step, threshold_step, missing_step;
+    i64 step;
     const double* values;  // `width` for each node
     const i64* features;   // the columns the tree was given, or null for all
     i64 count, n_features;
   };
   void add(const Source& source) { sources_.push_back(source); }
+  // From here on the trees are added up on their own, before the sum joins that
+  // of the trees before.
+  void part() { parts_.push_back(static_cast<i64>(sources_.size())); }
   // Arranges the trees added so far. The sources are of no use afterwards.
   bool arrange(int threads);
 
@@ -57,6 +60,7 @@ class Trees {
   bool build(const Source&, One&, std::vector<N>&) const;
 
   i64 width_, columns_ = 0;
+  std::vector<i64> parts_;
   std::vector<Source> sources_;
   std::vector<One> all_;
   std::vector<i64> used_;   // the features that occur in the trees

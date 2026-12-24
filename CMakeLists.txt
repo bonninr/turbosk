@@ -15,7 +15,7 @@ endif()
 find_package(pybind11 CONFIG REQUIRED)
 
 find_package(Threads REQUIRED)
-pybind11_add_module(_core csrc/module.cpp csrc/transforms.cpp csrc/categories.cpp csrc/models.cpp csrc/order.cpp csrc/trees.cpp
+pybind11_add_module(_core csrc/module.cpp csrc/transforms.cpp csrc/categories.cpp csrc/models.cpp csrc/order.cpp csrc/tables.cpp csrc/trees.cpp
                     csrc/pool.cpp csrc/loops.cpp)
 target_link_libraries(_core PRIVATE Python::NumPy Threads::Threads)
 target_compile_definitions(_core PRIVATE NPY_NO_DEPRECATED_API=NPY_2_0_API_VERSION)

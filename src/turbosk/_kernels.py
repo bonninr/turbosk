@@ -14,7 +14,8 @@ import functools
 import numpy as np
 import scipy.sparse as sparse
 from sklearn import ensemble, tree
-from sklearn.dummy import DummyRegressor
+from sklearn.dummy import DummyClassifier, DummyRegressor
+from sklearn.ensemble._base import _partition_estimators
 from sklearn.ensemble._gb import _init_raw_predictions
 from sklearn.ensemble._iforest import _average_path_length
 from sklearn.impute import SimpleImputer
@@ -92,10 +93,17 @@ def _few_nodes(self, X) -> bool:
 
 def _readable(X) -> bool:
     kinds = X.dtype.type in (np.float64, np.float32, np.int64, np.int32) and X.dtype.isnative and X.flags.aligned
-    # Rows lie one after the other, if with gaps: copies of X keep that order.
-    ordered = X.flags.c_contiguous or (X.ndim == 2 and X.strides[0] >= X.strides[1] * X.shape[1] > 0)
     # Results too small to be ordinary numbers go unnoticed, as in numpy.
-    return kinds and ordered and len(X) > 0 and np.geterr()["under"] == "ignore"
+    return kinds and X.ndim == 2 and len(X) > 0 and _layout(X) is not None and np.geterr()["under"] == "ignore"
+
+
+def _layout(X):
+    """The order of a copy of X: "C" where row lies behind row, if with gaps,
+    "F" where column does behind column, None for any other."""
+    if X.flags.c_contiguous:
+        return "C"
+    (down, across), (n, m) = X.strides, X.shape
+    return "C" if down >= across * m > 0 else "F" if across >= down * n > 0 else None
 
 
 # ---- Values one by one ---------------------------------------------------------
@@ -104,7 +112,7 @@ def _readable(X) -> bool:
 def _each(kind, X, a, b, check):
     if X.dtype.kind != "f" or not a.dtype == b.dtype == X.dtype:
         return None
-    out = np.empty(X.shape, X.dtype)
+    out = np.empty(X.shape, X.dtype, order=_layout(X))
     done = _core.each(kind, X, np.ascontiguousarray(a), np.ascontiguousarray(b), out, check, workers(X.size))
     return out if done else None
 
@@ -167,7 +175,7 @@ def _lanes(m, dtype):
 
 
 def normalize(self, X):
-    if self.norm != "l2" or X.dtype.kind != "f":
+    if self.norm != "l2" or X.dtype.kind != "f" or _layout(X) != "C":
         return None
     lanes, out = _lanes(X.shape[1], X.dtype), np.empty(X.shape, X.dtype)
     return out if lanes and _core.normalize(X, lanes, out, workers(X.size)) else None
@@ -229,7 +237,7 @@ def _to_uniform(self, X, inverse):
         return None
     if len(known) < 2 or known.shape[1] != X.shape[1] or len(self.references_) != len(known):
         return None
-    out = np.empty(X.shape)
+    out = np.empty(X.shape, order=_layout(X))
     done = _core.quantiles(X, known, np.ascontiguousarray(self.references_), inverse, out, workers(4 * X.size))
     return out if done else None
 
@@ -266,7 +274,7 @@ def discretize(self, X):
         return None
     edges = [np.ascontiguousarray(e[1:-1]) for e in self.bin_edges_]
     if self.encode == "ordinal":
-        out = np.empty(X.shape, X.dtype)
+        out = np.empty(X.shape, X.dtype, order=_layout(X))
         return out if _core.bins(X, edges, None, out, workers(2 * X.size)) else None
     encoder = self._encoder
     if encoder._drop_idx_after_grouping is not None or encoder._infrequent_enabled or not encoder.sparse_output:
@@ -421,8 +429,8 @@ def moments(X, spread=True):
     """Of each column of X without NaN: the sum, how many values, and with
     `spread` the sums of their distances from the mean and of the squares of
     these, in the order of numpy; or None."""
-    solid = type(X) is np.ndarray and X.ndim == 2 and X.dtype == np.float64 and X.flags.c_contiguous and _readable(X)
-    found = _core.moments(X, spread, workers(4 * X.size)) if solid and X.shape[1] > 1 else None
+    solid = type(X) is np.ndarray and X.ndim == 2 and X.dtype == np.float64 and X.flags.forc and _readable(X)
+    found = _core.moments(X, spread, workers(4 * X.size)) if solid and min(X.shape) > 1 else None
     return found if found is not None and found[1].all() else None
 
 
@@ -464,8 +472,9 @@ def confusion(y, z, labels):
 # ---- Trees -----------------------------------------------------------------------
 
 
-def arrange(estimators, rows, width=1, features=None, values=None):
-    """The trees of some estimators in one piece of memory, or None."""
+def arrange(estimators, rows, width=1, features=None, values=None, starts=()):
+    """The trees of some estimators in one piece of memory, or None. At `starts`
+    new sums begin, which join the others when they are complete."""
     held, members = [e.tree_ for e in estimators], []
     nodes = sum(t.node_count for t in held)
     if nodes > NODES * rows * len(held):
@@ -473,11 +482,21 @@ def arrange(estimators, rows, width=1, features=None, values=None):
     for k, (e, t) in enumerate(zip(estimators, held)):
         if type(e) not in TREES or e.is_categorical_ is not None or t.n_outputs != 1:
             return None
-        own = t.value.reshape(t.node_count, -1) if values is None else values[k].reshape(-1, 1)
+        if k in starts:
+            members.append(None)
+        state = t.__getstate__()  # quicker than the attributes, each of which is a new array
         chosen = None if features is None else np.ascontiguousarray(features[k], np.int64)
-        arrays = t.children_left, t.children_right, t.feature, t.threshold, t.missing_go_to_left
-        members.append((*arrays, np.ascontiguousarray(own), chosen, t.n_features))
-    return _core.Forest(width, members, workers(16 * nodes))
+        members.append((state["nodes"], state["values"] if values is None else values[k], chosen, t.n_features))
+    return _core.Forest(width, members, _offsets(state["nodes"].dtype), workers(16 * nodes))
+
+
+@functools.lru_cache(4)
+def _offsets(node):
+    """Where the numbers of a node are that a prediction needs, in bytes."""
+    kinds = {"left_child": "i8", "right_child": "i8", "feature": "i8", "threshold": "f8", "missing_go_to_left": "u1"}
+    if any(node[name] != kind for name, kind in kinds.items()):
+        raise TypeError
+    return [node.fields[name][1] for name in kinds]
 
 
 def votes(trees, X, vote, check, outputs, count, divisor=0.0, scale=1.0, begin=None):
@@ -518,7 +537,10 @@ def forest(classes, labels=False, bagged=False):
         members = self.estimators_
         if classes and any(len(e.classes_) != width for e in members):
             return None
-        trees, count = arrange(members, len(X), width, self.estimators_features_ if bagged else None), len(members)
+        features, starts = None, ()
+        if bagged:  # each job adds up its share, one after the other the sums
+            features, starts = self.estimators_features_, _partition_estimators(len(members), self.n_jobs)[2][1:-1]
+        trees, count = arrange(members, len(X), width, features, starts=starts), len(members)
         if trees is None or not labels:
             return trees and votes(trees, X, ADD, NO_INFINITY, width, count, float(count))
         threads = workers(X.size * count)
@@ -597,33 +619,35 @@ def isolation(self, X):
     return out if trees.scores(X, least, POWER, out, workers(X.size * len(members))) else None
 
 
-def raw_predict(original):
-    """BaseGradientBoosting._raw_predict for some of the rows, with the trees
-    that `arranged` prepared for all of them."""
-
-    @functools.wraps(original)
-    def _raw_predict(self, X):
-        trees = vars(self).get("_arranged")
-        if trees is None or type(X) is not np.ndarray or X.dtype != np.float32 or not X.flags.c_contiguous:
-            return original(self, X)
-        start = self._raw_predict_init(X)
-        out = np.array(start, np.float64, order="C")
-        if not trees.predict(X, SCALED, FINITE, float(self.learning_rate), 0.0, None, out, workers(X.size)):
-            return original(self, X)
-        return out if start.flags.c_contiguous else np.asfortranarray(out)
-
-    return _raw_predict
+def decision(self, X):
+    """GradientBoostingClassifier._raw_predict."""
+    zero, count = self.init_ == "zero" if isinstance(self.init_, str) else False, self.estimators_.shape[1]
+    if not zero and type(self.init_) is not DummyClassifier:
+        return None
+    trees = arrange(self.estimators_.ravel(), len(X))
+    if trees is None:
+        return None
+    out = np.empty((len(X), count))
+    out[:] = 0.0 if zero else _init_raw_predictions(X[:1], self.init_, self._loss, True)
+    done = trees.predict(X, SCALED, FINITE, float(self.learning_rate), 0.0, None, out, workers(X.size * self.estimators_.size))
+    return out if done else None
 
 
-def arranged(estimator, X, **_):
-    """The attribute that raw_predict looks for."""
-    if type(estimator) is not ensemble.GradientBoostingClassifier or not rounds_alike("boosting"):
-        return {}
-    try:
-        trees = arrange(estimator.estimators_.ravel(), len(X))
-    except Exception:
-        trees = None
-    return {} if trees is None else {"_arranged": trees}
+def _scores(self, X):
+    found = decision(self, X)
+    return found.ravel() if found is not None and found.shape[1] == 1 else found
+
+
+def _chances(self, X):
+    found = _scores(self, X)
+    return None if found is None else self._loss.predict_proba(found)
+
+
+def _choices(self, X):
+    found = _scores(self, X)
+    if found is None:
+        return None
+    return self.classes_[(found >= 0).astype(int) if found.ndim == 1 else np.argmax(found, axis=1)]
 
 
 def _likelihoods(self, X, classes, out):
@@ -772,6 +796,11 @@ KERNELS = {
     ensemble.BaggingRegressor: {"predict": _first_column(forest(False, bagged=True))},
     ensemble.BaggingClassifier: {"predict": forest(True, True, True), "predict_proba": forest(True, bagged=True)},
     ensemble.GradientBoostingRegressor: {"predict": _first_column(_checked("boosting", boosted))},
+    ensemble.GradientBoostingClassifier: {
+        "predict": _checked("boosting", _choices),
+        "predict_proba": _checked("boosting", _chances),
+        "decision_function": _checked("boosting", _scores),
+    },
     ensemble.AdaBoostRegressor: {"predict": weighted_median},
     ensemble.IsolationForest: {"score_samples": isolation},
 }

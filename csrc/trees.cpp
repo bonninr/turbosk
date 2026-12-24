@@ -62,7 +62,7 @@ bool Trees::build(const Source& tree, One& one, std::vector<N>& nodes) const {
     const auto [from, to, depth] = open.back();
     open.pop_back();
     if (from < 0 || from >= tree.count) return false;
-    const i64 left = item<i64>(tree.left + from * tree.left_step), right = item<i64>(tree.right + from * tree.right_step);
+    const i64 left = item<i64>(tree.left + from * tree.step), right = item<i64>(tree.right + from * tree.step);
     N& node = nodes[static_cast<std::size_t>(to)];
     if (left < 0) {  // the way never leaves a leaf again
       std::copy_n(tree.values + from * width_, width_, one.values.begin() + to * width_);
@@ -72,12 +72,12 @@ bool Trees::build(const Source& tree, One& one, std::vector<N>& nodes) const {
       put(node, ~0u, to, 0, true);
       continue;
     }
-    i64 feature = item<i64>(tree.feature + from * tree.feature_step);
+    i64 feature = item<i64>(tree.feature + from * tree.step);
     if (feature < 0 || feature >= tree.n_features || end + 2 > tree.count) return false;
     if (tree.features) feature = tree.features[feature];
     if (feature < 0 || feature >= columns_) return false;
-    put(node, key_not_above(item<double>(tree.threshold + from * tree.threshold_step)), end, place_[static_cast<std::size_t>(feature)],
-        tree.missing && item<unsigned char>(tree.missing + from * tree.missing_step));
+    put(node, key_not_above(item<double>(tree.threshold + from * tree.step)), end, place_[static_cast<std::size_t>(feature)],
+        item<unsigned char>(tree.missing + from * tree.step));
     open.push_back({right, end + 1, depth + 1});
     open.push_back({left, end, depth + 1});
     end += 2;
@@ -129,7 +129,7 @@ bool Trees::arrange(int threads) {
   std::vector<char> seen;
   for (const Source& tree : sources_) {
     for (i64 k = 0; k < tree.count; ++k) {
-      i64 feature = item<i64>(tree.feature + k * tree.feature_step);
+      i64 feature = item<i64>(tree.feature + k * tree.step);
       if (feature < 0) continue;  // a leaf
       if (feature >= tree.n_features) return false;
       if (tree.features) feature = tree.features[feature];
@@ -173,7 +173,20 @@ bool Trees::predict(const Loops& loops, const T* x, i64 step, i64 n, i64 m, Vote
   if (vote == Vote::add) std::fill_n(out, n * outputs, 0.0);
   const i64 width = width_, count = trees();
   alignas(64) i32 found[kTile];
+  double* const whole = out;
+  std::vector<double> apart(vote == Vote::add && !parts_.empty() ? static_cast<std::size_t>(n * outputs) : 0);
+  std::size_t next = 0;
+  const auto join = [&] {
+    if (out != whole)
+      for (i64 i = 0; i < n * outputs; ++i) whole[i] += out[i];
+  };
   for (i64 t = 0; t < count; ++t) {
+    if (!apart.empty() && next < parts_.size() && parts_[next] == t) {
+      join();
+      out = apart.data();
+      std::fill_n(out, n * outputs, 0.0);
+      ++next;
+    }
     const One& one = all_[static_cast<std::size_t>(t)];
     loops.descend(one.tree, keys, n, missing, found);
     const double* const values = one.values.data();
@@ -208,6 +221,8 @@ bool Trees::predict(const Loops& loops, const T* x, i64 step, i64 n, i64 m, Vote
         break;
     }
   }
+  join();
+  out = whole;
   if (divisor != 0.0)
     for (i64 i = 0; i < n * outputs; ++i) out[i] /= divisor;
   return true;

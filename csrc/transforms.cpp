@@ -23,12 +23,32 @@ bool each(int kind, const py::array& x, const py::array& a, const py::array& b, 
     using T = decltype(type);
     const Table<T> from(x);
     const T *first = solid<T>(a, 1), *second = solid<T>(b, 1);
-    T* const to = writable<T>(out, 2);
     const i64 n = from.n, m = from.m;
-    require(x.ndim() == 2 && out.shape(0) == n && out.shape(1) == m && a.shape(0) == m && b.shape(0) == m && m > 0);
+    const Table<T> target = result<T>(out, n, m);
+    T* const to = const_cast<T*>(target.data);
+    require(x.ndim() == 2 && a.shape(0) == m && b.shape(0) == m);
+    const bool upright = by_columns(from, target);
     py::gil_scoped_release free;
-    // Several rows at once, so that short rows fill the registers too.
     constexpr i64 kMost = 512;
+    if (upright) {
+      const bool stream = past_caches(2 * bytes_of<T>(n * m));
+      return share(n * m, kMost, few(threads), [&](i64 lo, i64 hi) {
+        Out<T> writer(to + lo, kMost, stream);
+        T* const as = scratch<T>(0, 2 * kMost);
+        const Flags flags(kWarned);
+        i64 last = -1;
+        const bool fine = down(lo, hi, n, kMost, [&](i64 j, i64 i, i64 size, i64) {
+          if (std::exchange(last, j) != j) std::fill_n(as, kMost, first[j]), std::fill_n(as + kMost, kMost, second[j]);
+          const T* const some = from.data + j * from.column + i;
+          if (!float_loops<T>().each(static_cast<Each>(kind), some, as, as + kMost, writer.take(), size, check)) return false;
+          writer.give(static_cast<std::size_t>(size));
+          return true;
+        });
+        writer.close();
+        return fine && flags.clean();
+      });
+    }
+    // Several rows at once, so that short rows fill the registers too.
     const i64 rows = std::max<i64>(1, kMost / m), tile = rows * m;
     std::vector<T> as(static_cast<std::size_t>(tile)), bs(static_cast<std::size_t>(tile));
     for (i64 i = 0; i < tile; ++i) as[i] = first[i % m], bs[i] = second[i % m];
@@ -209,9 +229,33 @@ bool bins(const py::array& x, const std::vector<py::array>& edges, const std::op
       counts.push_back(e.shape(0));
       most = std::max<i64>(most, e.shape(0));
     }
-    const auto run = [&](auto* to, const i32* add) {
+    const auto run = [&](auto* to, const i32* add, bool upright) {
       using V = std::remove_pointer_t<decltype(to)>;
       const bool stream = past_caches(bytes_of<T>(n * m) + bytes_of<V>(n * m));
+      if (most <= 16 && upright) {
+        std::vector<T> all(static_cast<std::size_t>(m * most * kTile), std::numeric_limits<T>::infinity());
+        for (i64 j = 0; j < m; ++j)
+          for (i64 e = 0; e < counts[j]; ++e) std::fill_n(all.begin() + (j * most + e) * kTile, kTile, lists[j][e]);
+        return share(n * m, kTile, few(threads), [&](i64 lo, i64 hi) {
+          Out<V> writer(to + lo, kTile, stream);
+          alignas(64) T last[kTile], found[kTile];
+          const bool fine = down(lo, hi, n, kTile, [&](i64 j, i64 i, i64 size, i64) {
+            const T* some = from.data + j * from.column + i;
+            if (size < kTile) {  // the edges are kTile apart
+              std::copy_n(some, size, last);
+              std::fill(last + size, last + kTile, T{0});
+              some = last;
+            }
+            if (!float_loops<T>().bins(some, all.data() + j * most * kTile, most, found, kTile)) return false;
+            V* const place = writer.take();
+            for (i64 k = 0; k < size; ++k) place[k] = static_cast<V>(found[k]);
+            writer.give(static_cast<std::size_t>(size));
+            return true;
+          });
+          writer.close();
+          return fine;
+        });
+      }
       if (most <= 16) {
         // Row after row, with the edges laid out in the same way.
         const i64 rows = std::max<i64>(1, 512 / m), tile = rows * m;
@@ -254,6 +298,30 @@ bool bins(const py::array& x, const std::vector<py::array>& edges, const std::op
         const std::vector<double> list(lists[j], lists[j] + counts[j]);
         if (counts[j] && !steps[static_cast<std::size_t>(j)].set(list.data(), 1, counts[j])) return false;
       }
+      if (upright) {
+        return share(n * m, kTile, threads, [&](i64 lo, i64 hi) {
+          Out<V> writer(to + lo, kTile, stream);
+          alignas(64) double values[kTile];
+          alignas(64) i32 found[kTile];
+          const bool fine = down(lo, hi, n, kTile, [&](i64 j, i64 i, i64 size, i64) {
+            const T* const own = from.data + j * from.column + i;
+            if (!float_loops<T>().ordinary(own, size, kFinite)) return false;
+            V* const place = writer.take();
+            if (counts[j] == 0) std::fill_n(place, size, V{0});
+            else {
+              const Ladder& ladder = steps[static_cast<std::size_t>(j)].ladder;
+              const double least = ladder.at[0];
+              for (i64 k = 0; k < size; ++k) values[k] = own[k] < least ? least : static_cast<double>(own[k]);
+              loops().climb(values, size, ladder, found);
+              for (i64 k = 0; k < size; ++k) place[k] = static_cast<V>(own[k] < least ? 0 : found[k] + 1);
+            }
+            writer.give(static_cast<std::size_t>(size));
+            return true;
+          });
+          writer.close();
+          return fine;
+        });
+      }
       return share(n, kTile, threads, [&](i64 lo, i64 hi) {
         Out<V> writer(to + lo * m, static_cast<std::size_t>(kTile * m), stream);
         T* const columns = scratch<T>(0, kTile * m);
@@ -288,12 +356,12 @@ bool bins(const py::array& x, const std::vector<py::array>& edges, const std::op
       i32* const to = writable<i32>(out, 1);
       require(first->shape(0) == m && out.shape(0) == n * m);
       py::gil_scoped_release free;
-      return run(to, add);
+      return run(to, add, false);
     }
-    T* const to = writable<T>(out, 2);
-    require(out.shape(0) == n && out.shape(1) == m);
+    const Table<T> target = result<T>(out, n, m);
+    const bool upright = by_columns(from, target);
     py::gil_scoped_release free;
-    return run(to, nullptr);
+    return run(const_cast<T*>(target.data), nullptr, upright);
   });
 }
 
@@ -302,10 +370,10 @@ bool bins(const py::array& x, const std::vector<py::array>& edges, const std::op
 bool quantiles(const py::array& x, const py::array& known, const py::array& references, bool inverse, const py::array& out, int threads) {
   const Table<double> from(x), marks(known);
   const double* const share_of = solid<double>(references, 1);
-  double* const to = writable<double>(out, 2);
   const i64 n = from.n, m = from.m, count = marks.n;
+  const Table<double> to = result<double>(out, n, m);
   require(x.ndim() == 2 && known.ndim() == 2 && marks.m == m && references.shape(0) == count && count >= 2);
-  require(out.shape(0) == n && out.shape(1) == m && share_of[0] == 0.0 && share_of[count - 1] == 1.0);
+  require(share_of[0] == 0.0 && share_of[count - 1] == 1.0);
   py::gil_scoped_release free;
   struct Column {
     Steps steps;
@@ -338,11 +406,10 @@ bool quantiles(const py::array& x, const py::array& known, const py::array& refe
   if (!usable) return false;
   const bool stream = past_caches(2 * bytes_of<double>(n * m));
   return share(n, kTile, threads, [&](i64 lo, i64 hi) {
-    Out<double> writer(to + lo * m, static_cast<std::size_t>(kTile * m), stream);
+    Tiles<double> writer(to, lo, stream);
     double* const columns = scratch<double>(0, kTile * m);
     for (i64 at = lo; at < hi; at += kTile) {
       const i64 size = std::min(kTile, hi - at);
-      double* const block = writer.take();
       turn(from, at, size, columns);
       for (i64 j = 0; j < m; ++j) {
         double* const own = columns + j * kTile;
@@ -350,8 +417,7 @@ bool quantiles(const py::array& x, const py::array& known, const py::array& refe
         const Column& c = all[static_cast<std::size_t>(j)];
         loops().interpolate(own, size, c.steps.ladder, c.values.data(), c.slopes.data(), c.lowest.data(), !inverse, own);
       }
-      turn(columns, kTile, m, size, block, m);
-      writer.give(static_cast<std::size_t>(size * m));
+      writer.give(columns, size);
     }
     writer.close();
     return true;
@@ -372,12 +438,14 @@ void power_strip(const double* x, const double* logs, double lambda, const Funct
 
 // Of each column, without NaN: the sum, how many values, and with `spread` the
 // sums of their distances from the mean and of the squares of these. All added
-// up row after row, as numpy does for two and more columns next to each other,
-// which puts 0 for NaN. None where one of them is not finite.
+// up as numpy does, which puts 0 for NaN: row after row for two and more columns
+// next to each other, in pairs where each column is in one piece. None where one
+// of them is not finite.
 py::object moments(const py::array& x, bool spread, int threads) {
-  const double* const from = solid<double>(x, 2);
+  const Table<double> table(x);
+  const double* const from = table.data;
   const i64 n = x.shape(0), m = x.shape(1);
-  require(n > 0 && m > 1);
+  require(x.ndim() == 2 && n > 1 && m > 1 && (table.solid() || table.upright()));
   py::array_t<double> sums(m), counts(m), offs(m), squares(m);
   double *const sum = sums.mutable_data(), *const count = counts.mutable_data();
   double *const off = offs.mutable_data(), *const square = squares.mutable_data();
@@ -408,7 +476,32 @@ py::object moments(const py::array& x, bool spread, int threads) {
       }
       return known;
     };
-    fine = share(m, 4, threads, [&](i64 lo, i64 hi) {
+    const auto alone = [&](i64 j) {
+      const double* const own = from + j * table.column;
+      i64 there = 0;
+      for (i64 i = 0; i < n; ++i) there += own[i] == own[i];
+      const auto value = [&](i64 i) { return own[i] == own[i] ? own[i] : 0.0; };
+      sum[j] = 0.0 + (there == n ? sum_in_pairs(0, n, [&](i64 i) { return own[i]; }) : sum_in_pairs(0, n, value));
+      count[j] = static_cast<double>(there);
+      off[j] = square[j] = 0.0;
+      if (spread) {
+        const double middle = sum[j] / count[j];
+        const auto far = [&](i64 i) { return own[i] == own[i] ? own[i] - middle : 0.0; };
+        off[j] = 0.0 + sum_in_pairs(0, n, far);
+        square[j] = 0.0 + sum_in_pairs(0, n, [&](i64 i) {
+          const double d = far(i);
+          return d * d;
+        });
+      }
+      return std::isfinite(sum[j]) && std::isfinite(square[j]);
+    };
+    if (!table.solid()) {
+      fine = share(m, 1, threads, [&](i64 lo, i64 hi) {
+        for (; lo < hi; ++lo)
+          if (!alone(lo)) return false;
+        return true;
+      });
+    } else fine = share(m, 4, threads, [&](i64 lo, i64 hi) {
       for (; lo + 4 <= hi; lo += 4)
         if (!some(lo, std::integral_constant<i64, 4>{})) return false;
       for (; lo < hi; ++lo)
@@ -535,25 +628,23 @@ double power_search(const py::array& x, const py::array& logs, double total, dou
 }
 
 // The transform of each column, then (y - center) / scale.
-// The transform of each column, then (y - center) / scale.
 bool power(const py::array& x, const py::array& lambdas, const py::array& center, const py::array& scale, const py::object& log1p,
            const py::object& expm1, const py::array& out, int threads) {
   const Table<double> from(x);
   const double *lambda = solid<double>(lambdas, 1), *middle = solid<double>(center, 1), *width = solid<double>(scale, 1);
-  double* const to = writable<double>(out, 2);
   const i64 n = from.n, m = from.m;
-  require(x.ndim() == 2 && out.shape(0) == n && out.shape(1) == m && lambdas.shape(0) == m && center.shape(0) == m && scale.shape(0) == m);
+  const Table<double> to = result<double>(out, n, m);
+  require(x.ndim() == 2 && lambdas.shape(0) == m && center.shape(0) == m && scale.shape(0) == m);
   const Function logarithm(log1p, 1), exponential(expm1, 1);
   py::gil_scoped_release free;
   const bool stream = past_caches(2 * bytes_of<double>(n * m));
   return share(n, kTile, threads, [&](i64 lo, i64 hi) {
-    Out<double> writer(to + lo * m, static_cast<std::size_t>(kTile * m), stream);
+    Tiles<double> writer(to, lo, stream);
     double* const columns = scratch<double>(0, kTile * m);
     double logs[kTile];
     const Flags flags(kWarned);
     for (i64 at = lo; at < hi; at += kTile) {
       const i64 size = std::min(kTile, hi - at);
-      double* const block = writer.take();
       turn(from, at, size, columns);
       for (i64 j = 0; j < m; ++j) {
         double* const values = columns + j * kTile;
@@ -563,8 +654,7 @@ bool power(const py::array& x, const py::array& lambdas, const py::array& center
         power_strip(values, logs, lambda[j], exponential, values, size);
         for (i64 i = 0; i < size; ++i) values[i] = (values[i] - middle[j]) / width[j];
       }
-      turn(columns, kTile, m, size, block, m);
-      writer.give(static_cast<std::size_t>(size * m));
+      writer.give(columns, size);
     }
     writer.close();
     return flags.clean();
@@ -598,6 +688,13 @@ bool ordinary(const py::array& x, bool gaps, int threads) {
     using T = decltype(type);
     const Table<T> from(x);
     py::gil_scoped_release free;
+    if (from.n > 1 && from.m > 1 && from.upright()) {
+      return share(from.n * from.m, 1024, threads, [&](i64 lo, i64 hi) {
+        return down(lo, hi, from.n, 1024, [&](i64 j, i64 i, i64 size, i64) {
+          return float_loops<T>().ordinary(from.data + j * from.column + i, size, gaps ? kNoInfinity : kFinite);
+        });
+      });
+    }
     const i64 rows = std::max<i64>(1, 1024 / std::max<i64>(1, from.m));
     return share(from.n, rows, threads, [&](i64 lo, i64 hi) {
       const Rows<T> source(from, rows);

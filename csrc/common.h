@@ -102,10 +102,18 @@ struct Table {  // with any layout; steps in items
     const i64 size = sizeof(T), across = a.ndim() == 2 ? a.strides(1) : 0;
     require(a.strides(0) % size == 0 && across % size == 0);
     row = a.strides(0) / size;
-    column = across / size;
+    column = m == 1 ? 1 : across / size;
   }
   bool solid() const { return column == 1 && (row == m || n < 2); }
+  bool upright() const { return row == 1 || n < 2; }  // each column in one piece
 };
+
+// n rows of m items, `step` apart, as m rows of n items.
+template <class T>
+void turn(const T* from, i64 step, i64 n, i64 m, T* out, i64 out_step) {
+  if constexpr (sizeof(T) == 4) loops().columns_4(reinterpret_cast<const u32*>(from), step, n, m, reinterpret_cast<u32*>(out), out_step);
+  else loops().columns_8(reinterpret_cast<const u64*>(from), step, n, m, reinterpret_cast<u64*>(out), out_step);
+}
 
 // Some rows at a time with their items next to each other: a copy where the
 // layout is another one. `step` leads from row to row.
@@ -121,6 +129,10 @@ class Rows {
     const T* from = x_.data + first * x_.row;
     if (near_) return from;
     T* to = copy_;
+    if (x_.row == 1 && x_.column != 1) {  // the columns are the rows of another table
+      turn(from, x_.column, x_.m, rows, to, x_.m);
+      return copy_;
+    }
     for (i64 i = 0; i < rows; ++i, from += x_.row, to += x_.m) {
       if (x_.column == 1) {
         std::memcpy(to, from, static_cast<std::size_t>(x_.m) * sizeof(T));
@@ -153,20 +165,79 @@ auto by_number(const py::array& x, F&& f) {
   return by_float(x, std::forward<F>(f));
 }
 
-// n rows of m items, `step` apart, as m rows of n items.
-template <class T>
-void turn(const T* from, i64 step, i64 n, i64 m, T* out, i64 out_step) {
-  if constexpr (sizeof(T) == 4) loops().columns_4(reinterpret_cast<const u32*>(from), step, n, m, reinterpret_cast<u32*>(out), out_step);
-  else loops().columns_8(reinterpret_cast<const u64*>(from), step, n, m, reinterpret_cast<u64*>(out), out_step);
-}
-
 // Up to kTile rows of a table as columns of kTile items.
 template <class T>
 void turn(const Table<T>& x, i64 at, i64 n, T* out) {
   const T* const from = x.data + at * x.row;
   if (x.column == 1) return turn(from, x.row, n, x.m, out, kTile);
+  if (x.row == 1) {
+    for (i64 j = 0; j < x.m; ++j) std::copy_n(from + j * x.column, n, out + j * kTile);
+    return;
+  }
   for (i64 j = 0; j < x.m; ++j)
     for (i64 i = 0; i < n; ++i) out[j * kTile + i] = from[i * x.row + j * x.column];
+}
+
+// A new table with rows or columns in one piece, written from the front in tiles
+// of up to kTile rows that are given as columns of kTile items.
+template <class T>
+class Tiles {
+ public:
+  Tiles(const Table<T>& to, i64 first, bool stream) : to_(to), by_rows_(to.solid()) {
+    T* const start = const_cast<T*>(to.data) + first * to.row;
+    writers_.resize(by_rows_ ? 1 : static_cast<std::size_t>(to.m));
+    if (by_rows_) writers_[0].open(start, static_cast<std::size_t>(kTile * to.m), stream);
+    else
+      for (i64 j = 0; j < to.m; ++j) writers_[static_cast<std::size_t>(j)].open(start + j * to.column, kTile, stream);
+  }
+  void give(const T* columns, i64 rows) {
+    if (by_rows_) {
+      turn(columns, kTile, to_.m, rows, writers_[0].take(), to_.m);
+      writers_[0].give(static_cast<std::size_t>(rows * to_.m));
+      return;
+    }
+    for (i64 j = 0; j < to_.m; ++j) {
+      Out<T>& writer = writers_[static_cast<std::size_t>(j)];
+      std::copy_n(columns + j * kTile, rows, writer.take());
+      writer.give(static_cast<std::size_t>(rows));
+    }
+  }
+  void close() {
+    for (Out<T>& writer : writers_) writer.close();
+  }
+
+ private:
+  const Table<T>& to_;
+  bool by_rows_;
+  std::vector<Out<T>> writers_;
+};
+
+// The result of a loop, a new array of n rows of m items in either order.
+template <class T>
+Table<T> result(const py::array& out, i64 n, i64 m) {
+  const Table<T> to(out);
+  require(out.ndim() == 2 && out.writeable() && to.n == n && to.m == m && m > 0 && (to.solid() || (to.upright() && to.column == n)));
+  return to;
+}
+
+// Whether to go through x column by column, to a result of the same layout.
+template <class T>
+bool by_columns(const Table<T>& x, const Table<T>& out) {
+  const bool upright = x.n > 1 && x.m > 1 && x.upright();
+  require(upright ? out.upright() : out.solid());
+  return upright;
+}
+
+// part(column, first row, rows, place in a result without gaps) for some of all
+// items, column after column, no more than `most` at once.
+template <class F>
+bool down(i64 lo, i64 hi, i64 n, i64 most, F&& part) {
+  for (i64 at = lo; at < hi;) {
+    const i64 j = at / n, i = at % n, size = std::min({most, hi - at, n - i});
+    if (!part(j, i, size, at)) return false;
+    at += size;
+  }
+  return true;
 }
 
 // The loop of a numpy function, to call without the GIL: its values depend on
@@ -263,5 +334,6 @@ void add_transforms(py::module_&);
 void add_categories(py::module_&);
 void add_models(py::module_&);
 void add_order(py::module_&);
+void add_tables(py::module_&);
 
 }  // namespace turbosk

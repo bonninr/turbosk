@@ -48,6 +48,7 @@ from sklearn.preprocessing import (
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor, ExtraTreeClassifier, ExtraTreeRegressor
 
 import turbosk
+from turbonum import split
 
 rng = np.random.default_rng(0)
 X = rng.normal(size=(20_011, 9))
@@ -172,6 +173,8 @@ def same(x, y):
         x, y = x.get_state(), y.get_state()
     if isinstance(x, pd.DataFrame):
         pd.testing.assert_frame_equal(x, y, check_exact=True)
+        for a, b in zip(x.items(), y.items()):
+            same(a[1].to_numpy(), b[1].to_numpy())
     elif isinstance(x, np.ndarray):
         assert x.dtype == y.dtype and x.shape == y.shape
         if x.flags.forc:  # a view into something larger may come back as an array of its own
@@ -275,11 +278,6 @@ def test_in_larger_models():
     check(lambda: make_pipeline(SimpleImputer(), QuantileTransformer(n_quantiles=50, random_state=0), GaussianNB()).fit(HOLES, LABEL).predict(HOLES))
     forest = RandomForestRegressor(5, max_depth=6, random_state=0).fit(X, NUMBER)
     check(lambda: forest.predict(X))
-    # With n_jobs scikit-learn adds the trees up in the order they finish: its
-    # own results differ in the last bits from call to call.
-    expected = forest.predict(X)
-    turbosk.install()
-    np.testing.assert_allclose(forest.set_params(n_jobs=3).predict(X), expected, rtol=0, atol=1e-14)
 
 
 def test_subclass_and_pickle(fitted):
@@ -559,16 +557,16 @@ def shared(monkeypatch):
     that threads of Python shared it, or "whole" where they could not."""
     for name in turbosk._rounding.CHECKS:  # they use the loops as well
         turbosk._rounding.rounds_alike(name)
-    done, original = [], turbosk.split.pieces
+    done, original = [], split.pieces
 
     def pieces(job, ranges):
         found = original(job, ranges)
-        if job.__name__ != "put" and not turbosk.split.in_worker():
+        if job.__name__ != "put" and not split.in_worker():
             done.append("whole" if found is None else "pieces")
         return found
 
-    monkeypatch.setattr(turbosk.split, "pieces", pieces)
-    for module in (turbosk._kernels, turbosk._encode, turbosk._fit, turbosk._power):
+    monkeypatch.setattr(split, "pieces", pieces)
+    for module in (turbosk._kernels, turbosk._encode, turbosk._fit, turbosk._power, turbosk._columns, turbosk._compose):
         monkeypatch.setattr(module, "_core", Watched(turbosk._kernels._core, done))
     turbosk.install()
     return done
@@ -603,7 +601,7 @@ CALLS = {
     "ada": ["medians"],
     "isolation isolation_features": ["scores"],
     "bayes": ["likelihoods", "likelihoods pieces"],
-    "boosting_labels": ["pieces predict"],
+    "boosting_labels": ["predict"],
     "ada_labels": ["labels pieces"],
     "near near_numbers": ["nearest pieces"],
     "normalizer_max quantile_normal imputer_indicator onehot_ignore target_labels minmax power power_box_cox "

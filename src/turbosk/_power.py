@@ -16,7 +16,7 @@ from turbonum import threads
 from . import _core
 from ._calls import MIN_ITEMS, pieces
 from ._fit import splits
-from ._kernels import KERNELS, moments, workers
+from ._kernels import KERNELS, _layout, moments, workers
 
 WORK = 16  # the logarithm and the power cost as much as this many items elsewhere
 LEAST = 1 << 10  # items, for a search that goes over them again and again
@@ -90,7 +90,7 @@ def transform(self, X):
         if type(scaler) is not StandardScaler or not scaler.with_mean or not scaler.with_std:
             return None
         center, scale = scaler.mean_.astype(X.dtype), scaler.scale_.astype(X.dtype)
-    out = np.empty(X.shape)
+    out = np.empty(X.shape, order=_layout(X))
     done = _core.power(X, lambdas, center, scale, LOG1P, EXPM1, out, workers(WORK * X.size))
     return out if done else None
 

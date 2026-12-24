@@ -9,6 +9,7 @@ import numpy as np
 import scipy.sparse as sparse
 from joblib import effective_n_jobs
 from sklearn import config_context, get_config
+from sklearn.ensemble import BaggingClassifier, BaggingRegressor
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, PolynomialFeatures, SplineTransformer, TargetEncoder
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor, ExtraTreeClassifier, ExtraTreeRegressor
 from turbonum import split
@@ -106,8 +107,9 @@ def _stack_csr(parts):
 
 
 def _one_by_one(estimator) -> bool:
-    """Whether the parts of a model add up in a fixed order on one core."""
-    if getattr(estimator, "verbose", 0) or (hasattr(estimator, "n_jobs") and effective_n_jobs(estimator.n_jobs) != 1):
+    """Whether the parts of a model add up in a fixed order."""
+    jobs = getattr(estimator, "n_jobs", None)
+    if getattr(estimator, "verbose", 0) or not (jobs is None or (type(jobs) is int and jobs != 0)):
         return False
     # Other models may use BLAS, whose last bits depend on the number of rows.
     if getattr(estimator, "init", None) not in (None, "zero"):  # of gradient boosting
@@ -144,7 +146,10 @@ def _fits(estimator, cls, X, kwargs) -> bool:
         return False
     if _work(estimator, X) < MIN_ITEMS * HELD.get(cls, 1):
         return False
-    return plain(estimator, cls, X)
+    if not plain(estimator, cls, X):
+        return False
+    # In bagging the jobs add up what is theirs first.
+    return cls not in (BaggingClassifier, BaggingRegressor) or effective_n_jobs(estimator.n_jobs) == 1
 
 
 def by_rows(cls, original, prepare=lambda estimator, X, **_: {}):
@@ -154,7 +159,13 @@ def by_rows(cls, original, prepare=lambda estimator, X, **_: {}):
     def method(self, *args, **kwargs):
         X, args, kwargs = first(args, kwargs)
         if len(args) == 1 and _fits(self, cls, X, kwargs):
+            if hasattr(self, "_fit_method"):
+                X = np.ascontiguousarray(X)  # as the search in a tree needs it
             shared = prepare(self, X, **kwargs)
+            if hasattr(self, "n_jobs"):
+                # Forests add up their trees in the order in which the jobs end.
+                # One job gives one of these results, the same for all parts.
+                shared["n_jobs"] = 1
 
             def job(lo, hi):
                 # KBinsDiscretizer changes its encoder for the time of a call.

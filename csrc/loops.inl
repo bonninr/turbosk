@@ -594,6 +594,15 @@ inline double part(const double* x, const double* mean, const double* variance, 
   return d * d / variance[j];
 }
 
+void add_distances(const double* x, double mean, double variance, double* sums, i64 n) {
+  for (i64 i = 0; i < n; ++i) {
+    const double d = x[i] - mean;
+    const double square = d * d;
+    const double share = square / variance;
+    sums[i] += share;
+  }
+}
+
 // In the order of numpy's sum over a row: eight sums side by side, long rows
 // in halves.
 double distance(const double* x, const double* mean, const double* variance, i64 m) {
@@ -844,8 +853,8 @@ constexpr FloatLoops<T> float_loops() {
 
 extern const Loops TURBOSK_LOOPS = {
     float_loops<float>(), float_loops<double>(), codes<float>, codes<double>,       codes<i32>, codes<i64>,
-    columns<u32>,         columns<u64>,          turn4,        basis,               distance,   climb,
-    interpolate,          descend,               apart,        median,
+    columns<u32>,         columns<u64>,          turn4,        basis,               distance,   add_distances,
+    climb,    interpolate,          descend,               apart,        median,
     fold_sums,            fold_squares,
 };
 

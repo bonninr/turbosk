@@ -122,6 +122,8 @@ struct Loops {
   bool (*basis)(const double* x, const double* knots, i64 count, int degree, double* weight, i32* places);
   // sum over j of (x - mean)^2 / variance, for one row
   double (*distance)(const double* x, const double* mean, const double* variance, i64 m);
+  // The part of one column for n rows, added to `sums`.
+  void (*add_distances)(const double* x, double mean, double variance, double* sums, i64 n);
   // The place in the ladder of each x, which is not below its first number.
   void (*climb)(const double* x, i64 n, const Ladder&, i32* places);
   // numpy.interp for up to kTile values, or with `both` the mean from both sides.

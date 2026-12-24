@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import threading
 import warnings
 import weakref
@@ -9,16 +10,18 @@ import weakref
 import numpy as np
 from sklearn.metrics import _classification, _ranking
 from sklearn.model_selection import KFold, StratifiedKFold, check_cv
-from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, TargetEncoder
+from sklearn.preprocessing import TargetEncoder
 from sklearn.utils import check_array
 from sklearn.utils._encode import _nandict
+from sklearn.utils._set_output import _wrap_data_with_container
 
-from . import _core, _kernels
-from ._calls import MIN_ITEMS, is_table, ours, pieces, plain
+from . import _columns, _core, _kernels
+from ._calls import MIN_ITEMS, is_table, ours, pieces, plain, shell
+from ._columns import ENCODERS
 from ._fit import FEW, assume, fresh, splits
+from ._frames import is_frame, is_line
 from ._rounding import rounds_alike
 
-ENCODERS = (OneHotEncoder, OrdinalEncoder, TargetEncoder)
 _LISTS = dict.fromkeys(("categories_", "_infrequent_indices", "_default_to_infrequent_mappings"), 0)
 
 
@@ -43,6 +46,10 @@ def encoder_fit(original):
 
     @functools.wraps(original)
     def _fit(self, X, **kwargs):
+        if type(self) in ENCODERS and is_frame(X):
+            found = _columns.fit(self, original, X, kwargs)
+            if found is not None:
+                return found
         if type(self) in ENCODERS and splits(self, X, "biufUS", FEW):
             values = None if _counts(self, kwargs) else _different(X)
             if values is not None:
@@ -109,6 +116,9 @@ def encoder_transform(original):
 
     @functools.wraps(original)
     def _transform(self, X, **kwargs):
+        if type(self) is TargetEncoder and is_frame(X) and not _columns.stands_in(X):
+            found = attempt(_columns.codes, self, X)
+            return original(self, X, **kwargs) if found is None else found
         if type(self) in ENCODERS and type(X) is np.ndarray and X.ndim == 2 and ours():
             text = X.dtype.kind == "U"
             if text or (type(self) is TargetEncoder and is_table(X) and X.size >= MIN_ITEMS):
@@ -196,7 +206,8 @@ def target_encodings(original):
         if ready is not None and ready[0] is self and ready[1] is X and ready[2] is y:
             _held.ready = None
             return ready[3]
-        return original(self, X, y)
+        with _columns.remembered():
+            return original(self, X, y)
 
     return _fit_encodings_all
 
@@ -207,32 +218,50 @@ def target_fit_transform(original):
 
     @functools.wraps(original)
     def fit_transform(self, X, y, **params):
-        if not params and splits(self, X, "biuf") and plain(self, TargetEncoder, X) and type(y) is np.ndarray:
-            if self.shuffle == "deprecated" and self.random_state == "deprecated":  # else scikit-learn warns
-                state = np.random.get_state(legacy=False)
+        framed = type(self) is TargetEncoder and is_frame(X) and ours() and not hasattr(self, "_skl_callbacks")
+        whole = framed or (splits(self, X, "biuf") and plain(self, TargetEncoder, X))
+        if not params and whole and (type(y) is np.ndarray or (framed and is_line(y))):
+            given = {name: getattr(self, name) for name in ("shuffle", "random_state") if getattr(self, name) != "deprecated"}
+            generator, out = given.get("random_state"), None
+            state = np.random.get_state(legacy=False)
+            if not isinstance(generator, np.random.RandomState):  # it would have to go back if this fails
                 try:
                     with warnings.catch_warnings():
                         warnings.simplefilter("error")
-                        return _fold_by_fold(self, X, y)
+                        out = _fold_by_fold(self, X, y, {"shuffle": True, **given})
                 except Exception:
                     np.random.set_state(state)
-                try:
-                    return original(self, X, y)
-                finally:
-                    _held.ready = None
+            if out is not None:
+                if given:
+                    _warn(self, inspect.unwrap(original))
+                return _wrap_data_with_container("transform", out, X, self) if framed else out
+            try:
+                return original(self, X, y)
+            finally:
+                _held.ready = None
         return original(self, X, y, **params)
 
     return fit_transform
 
 
-def _fold_by_fold(self, X, y):
+def _warn(encoder, fit_transform):
+    """What scikit-learn says about the parameters of an encoder, from its own
+    lines: these end at a cv that is none."""
+    twin = shell(encoder, cv="none", _fit_encodings_all=lambda X, y: (None,) * 4)
+    try:
+        fit_transform(twin, None, None)
+    except ValueError:
+        pass
+
+
+def _fold_by_fold(self, X, y, drawing):
     self._validate_params()
     ready = codes, _, target, n_categories = self._fit_encodings_all(X, y)
     _held.ready = self, X, y, ready  # for the original, if it has to go on
     binary = self.target_type_ == "binary"  # as 0 and 1
     if codes.dtype != np.uint8 or not rounds_alike("encodings") or not (binary or (self.target_type_ == "continuous" and target.dtype == np.float64)):
         raise ValueError
-    fold, count = _folds(check_cv(self.cv, y, classifier=binary, shuffle=True), X, y)
+    fold, count = _folds(check_cv(self.cv, y, classifier=binary, **drawing), X, y)
     target, smooth = np.asarray(target, np.float64), SMOOTH if self.smooth == "auto" else float(self.smooth)
     threads = _kernels.workers(4 * X.size)
     tables = _core.fold_means(codes, fold, count, target, n_categories.tolist(), smooth, threads)
