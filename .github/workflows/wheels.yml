@@ -5,6 +5,10 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      python:
+        description: Python versions to build for (cp313, or cp3* for all)
+        default: cp313
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -14,9 +18,37 @@ permissions:
   contents: read
 
 jobs:
+  # Which Pythons this run builds for, and where to test them.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.plan.outputs.python }}
+      tests: ${{ steps.plan.outputs.tests }}
+    steps:
+      - id: plan
+        env:
+          # A pull request gets one Python, a release all of them.
+          PYTHON: ${{ github.event_name == 'pull_request' && 'cp313' || inputs.python || 'cp3*' }}
+        run: |
+          case "$PYTHON" in
+            'cp3*') first=3.13 more='3.12 3.14 3.15' ;;
+            cp31[2-9]) first=3.${PYTHON#cp3} more= ;;
+            *) echo "::error::cp3* or one version such as cp313, not $PYTHON"; exit 1 ;;
+          esac
+          rows=
+          for runner in ubuntu-24.04 ubuntu-24.04-arm windows-2022 windows-11-arm macos-15 macos-15-intel; do
+            rows="$rows,{\"runner\":\"$runner\",\"python\":\"$first\"}"
+          done
+          for python in $more; do rows="$rows,{\"runner\":\"ubuntu-24.04\",\"python\":\"$python\"}"; done
+          echo "python=$PYTHON" >> "$GITHUB_OUTPUT"
+          echo "tests={\"include\":[${rows#,}]}" >> "$GITHUB_OUTPUT"
+
   wheels:
     name: ${{ matrix.platform }}
+    needs: plan
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -24,14 +56,16 @@ jobs:
           - {runner: ubuntu-24.04, platform: manylinux_x86_64}
           - {runner: ubuntu-24.04-arm, platform: manylinux_aarch64}
           - {runner: windows-2022, platform: win_amd64}
+          - {runner: windows-11-arm, platform: win_arm64}
           - {runner: macos-15, platform: macosx_arm64}
+          - {runner: macos-15-intel, platform: macosx_x86_64}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
         env:
-          CIBW_BUILD: cp3*-${{ matrix.platform }}
+          CIBW_BUILD: ${{ needs.plan.outputs.python }}-${{ matrix.platform }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-${{ matrix.platform }}
@@ -53,17 +87,12 @@ jobs:
 
   test:
     name: ${{ matrix.runner }}, Python ${{ matrix.python }}
-    needs: wheels
+    needs: [plan, wheels]
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, windows-2022, macos-15]
-        python: ["3.13"]
-        include:
-          - {runner: ubuntu-24.04, python: "3.12"}
-          - {runner: ubuntu-24.04, python: "3.14"}
-          - {runner: ubuntu-24.04, python: "3.15"}
+      matrix: ${{ fromJSON(needs.plan.outputs.tests) }}
     defaults:
       run:
         shell: bash
@@ -74,8 +103,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository_owner }}/turbonum
-          # Only needed while that repository is private: a token that may read it.
-          token: ${{ secrets.TURBONUM_TOKEN || github.token }}
+          # Only needed while that repository is private: a key that may read it.
+          ssh-key: ${{ secrets.TURBONUM_KEY }}
           path: .turbonum
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
