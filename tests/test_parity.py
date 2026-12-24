@@ -132,7 +132,10 @@ def fitted():
 
 
 @pytest.fixture(autouse=True)
-def _clean():
+def _clean(monkeypatch):
+    # All that can be shared is: test_threads_by_work has the limits.
+    monkeypatch.setattr(turbosk._calls, "MIN_ITEMS", 1 << 12)
+    monkeypatch.setattr(turbosk._calls, "HELD", {})
     turbosk.uninstall()
     turbosk.set_threads(4)
     yield
@@ -148,6 +151,13 @@ def outcome(f):
         except Exception as error:
             return type(error).__name__, str(error)
     return result, sorted({str(w.message) for w in seen})
+
+
+def _difference(x, y):
+    """How far apart two arrays of a kind are, in one line."""
+    size, (x, y) = x.itemsize, (np.frombuffer(a.tobytes(), np.uint8).reshape(-1, a.itemsize) for a in (x, y))
+    where = np.flatnonzero((x != y).any(axis=1))
+    return f"{len(where)} of {len(x)} values of {size} bytes differ, the first at {where[0]}"
 
 
 def same(x, y):
@@ -168,8 +178,9 @@ def same(x, y):
             assert x.flags.c_contiguous == y.flags.c_contiguous and x.flags.f_contiguous == y.flags.f_contiguous
         if x.dtype == object:  # the bytes would be addresses
             same(x.ravel().tolist(), y.ravel().tolist())
-        else:
-            assert x.tobytes() == y.tobytes()
+        else:  # outside of the assert, which would print all of the bytes
+            alike = x.tobytes() == y.tobytes()
+            assert alike, _difference(x, y)
     elif isinstance(x, dict):
         same(list(x.items()), list(y.items()))
     elif isinstance(x, (list, tuple)):
@@ -279,7 +290,7 @@ def test_subclass_and_pickle(fitted):
     check(lambda: Mine().fit(X).transform(X))
     turbosk.install()
     again = pickle.loads(pickle.dumps(fitted["tree"]))
-    assert np.array_equal(again.predict(X), fitted["tree"].predict(X))
+    same(again.predict(X), fitted["tree"].predict(X))
 
 
 def test_uninstall():
@@ -307,6 +318,9 @@ FITS = {
     "quantile_generator": (QuantileTransformer(n_quantiles=50, subsample=999, random_state=np.random.RandomState(5)), "table"),
     "quantile_global": (QuantileTransformer(n_quantiles=50, subsample=999), "table"),
     "quantile_wrong": (QuantileTransformer(random_state="no"), "table"),
+    "standard": (StandardScaler(), "table"),
+    "standard_no_mean": (StandardScaler(with_mean=False), "table"),
+    "standard_no_std": (StandardScaler(with_std=False), "table"),
     "power": (PowerTransformer(), "table"),
     "power_plain": (PowerTransformer(standardize=False), "table"),
     "power_box_cox": (PowerTransformer("box-cox"), "positive"),
@@ -461,7 +475,8 @@ def test_inputs_and_encoder_stay(fitted):
         before, state = data.copy(), pickle.dumps(estimator)
         estimator.transform(data)
         clone(estimator).fit(data)
-        assert data.tobytes() == before.tobytes() and pickle.dumps(estimator) == state
+        stayed = data.tobytes() == before.tobytes() and pickle.dumps(estimator) == state
+        assert stayed, name
 
 
 def test_no_reference():
@@ -469,7 +484,8 @@ def test_no_reference():
     for name, (estimator, kind) in FITS.items():
         if "wrong" not in name and "clash" not in name and "few" not in name:
             made = clone(estimator).fit(_tables(kind)["whole"], NUMBER)
-            assert b"turbosk" not in pickle.dumps(made)
+            found = b"turbosk" in pickle.dumps(made)
+            assert not found, name
             same(vars(clone(made)).keys() - {"random_state"}, vars(clone(estimator)).keys() - {"random_state"})
 
 
@@ -515,63 +531,141 @@ def test_scores():
     check(lambda: roc_auc_score(table * 2, scores))
 
 
-CALLS = {
-    "binarizer bins bins_sparse normalizer normalizer_max ordinal ordinal_unknown quantile quantile_normal imputer "
-    "tree tree_labels bayes boosting boosting_labels onehot onehot_ignore onehot_infrequent target target_labels "
-    "standard standard_no_mean minmax maxabs robust power power_plain power_box_cox polynomial polynomial_fortran spline "
-    "spline_sparse spline_periodic extra_tree extra_tree_labels forest forest_labels extra_trees extra_trees_labels isolation "
-    "isolation_features ada ada_labels bagging bagging_labels near near_labels near_numbers": True,
-    "bins_dense onehot_dense imputer_in_place robust_in_place boosting_from_ridge bagging_ridge near_brute": False,
-}
+class Watched:
+    """turbosk._core, or an object from it, that notes which calls took their input."""
+
+    def __init__(self, real, done):
+        self._real, self._done = real, done
+
+    def __getattr__(self, name):
+        member = getattr(self._real, name)
+        if not callable(member):
+            return member
+
+        def call(*args):
+            found = member(*([a._real if type(a) is Watched else a for a in x] if type(x) is list else x for x in args))
+            if isinstance(member, type):
+                return Watched(found, self._done)
+            if found is not None and found is not False:
+                self._done.append(name)
+            return found
+
+        return call
 
 
 @pytest.fixture
 def shared(monkeypatch):
-    """The outcome of every attempt to share work, joining results aside."""
+    """What did the work: loops of turbosk by name, and "pieces" for each time
+    that threads of Python shared it, or "whole" where they could not."""
+    for name in turbosk._rounding.CHECKS:  # they use the loops as well
+        turbosk._rounding.rounds_alike(name)
     done, original = [], turbosk.split.pieces
 
     def pieces(job, ranges):
         found = original(job, ranges)
         if job.__name__ != "put" and not turbosk.split.in_worker():
-            done.append(found is not None)
+            done.append("whole" if found is None else "pieces")
         return found
 
     monkeypatch.setattr(turbosk.split, "pieces", pieces)
+    for module in (turbosk._kernels, turbosk._encode, turbosk._fit, turbosk._power):
+        monkeypatch.setattr(module, "_core", Watched(turbosk._kernels._core, done))
     turbosk.install()
     return done
+
+
+# The loops that each call takes, a line per method where they differ. With "pieces" the
+# rest of the call is scikit-learn's own code on threads; without any, all of it.
+# Loops that stand in for compiled code, and what they are compared by.
+COMPARED = {"quantiles": "interpolation", "splines": "splines", "nearest": "distances", "target_means": "encodings", "fold_means": "encodings"}
+
+
+def left_out(name, loops) -> bool:
+    """Whether the installed libraries round in a way that a loop does not know,
+    as builds for ARM may: scikit-learn then does the work."""
+    wanted = {COMPARED[loop] for loop in loops if loop in COMPARED} | ({"boosting"} if name.startswith("boosting") else set())
+    odd = "normalize" in loops and turbosk._kernels._lanes(X.shape[1], X.dtype) is None
+    return odd or not all(map(turbosk._rounding.rounds_alike, wanted))
+
+
+CALLS = {
+    "binarizer imputer maxabs robust standard standard_no_mean": ["each"],
+    "bins bins_sparse": ["bins"],
+    "bins_dense onehot_dense ordinal ordinal_unknown target": ["values"],
+    "onehot onehot_infrequent": ["places"],
+    "normalizer": ["normalize"],
+    "quantile": ["quantiles"],
+    "power_plain": ["power"],
+    "polynomial": ["products"],
+    "spline": ["splines"],
+    "tree boosting extra_tree forest extra_trees bagging": ["predict"],
+    "tree_labels extra_tree_labels forest_labels extra_trees_labels bagging_labels": ["labels", "predict"],
+    "ada": ["medians"],
+    "isolation isolation_features": ["scores"],
+    "bayes": ["likelihoods", "likelihoods pieces"],
+    "boosting_labels": ["pieces predict"],
+    "ada_labels": ["labels pieces"],
+    "near near_numbers": ["nearest pieces"],
+    "normalizer_max quantile_normal imputer_indicator onehot_ignore target_labels minmax power power_box_cox "
+    "polynomial_fortran spline_sparse spline_periodic spline_error near_labels": ["pieces"],
+    "imputer_in_place robust_in_place boosting_from_ridge bagging_ridge near_brute": [""],
+}
 
 
 @pytest.mark.parametrize("name, wanted", [(name, wanted) for names, wanted in CALLS.items() for name in names.split()])
 def test_is_split(name, wanted, fitted, shared):
     estimator, data = fitted[name], ESTIMATORS[name][1]
-    for method in turbosk.METHODS[type(estimator)]:
-        if method != "fit" and hasattr(estimator, method):
-            shared.clear()
-            getattr(estimator, method)(data.copy())
-            assert shared == [True] * wanted, method
+    methods = [m for m in turbosk.METHODS[type(estimator)] if m != "fit" and hasattr(estimator, m)]
+    for method, loops in zip(methods, wanted * len(methods) if len(wanted) == 1 else wanted, strict=True):
+        shared.clear()
+        getattr(estimator, method)(data.copy())
+        if not left_out(name, loops.split()):
+            assert sorted(set(shared)) == loops.split(), method
 
 
-@pytest.mark.parametrize("name", FITS)
-def test_fit_is_split(name, shared):
+FIT_CALLS = {
+    "robust robust_range robust_center robust_scale imputer_median imputer_kept": "windows",
+    "bins": "ordinary windows",
+    "bins_dense quantile_all": "lines ordinary pieces",
+    "quantile quantile_generator quantile_global": "drawn_quantiles ordinary",
+    "standard standard_no_mean standard_no_std imputer": "moments",
+    "power": "moments pieces power_line power_open power_search",
+    "power_plain": "moments pieces power_open power_search",
+    "imputer_common imputer_code ordinal ordinal_missing ordinal_given onehot": "count_values",
+    "target target_smooth target_seed": "count_values target_means values",
+    "power_box_cox": "moments pieces",
+    "ordinal_unknown onehot_infrequent onehot_drop onehot_given": "pieces",
+    "robust_in_place bins_means bins_listed bins_ordinal bins_uniform imputer_indicator": "",
+}
+
+
+@pytest.mark.parametrize("name, wanted", [(name, wanted) for names, wanted in FIT_CALLS.items() for name in names.split()])
+def test_fit_is_split(name, wanted, shared):
     estimator, kind = FITS[name]
-    if name in ("robust_wrong", "quantile_wrong", "ordinal_clash", "onehot_too_few"):
-        return
-    data = _tables(kind)["whole"]
-    clone(estimator).fit(data, NUMBER)
-    alone = ("robust_in_place", "bins_means", "bins_listed", "imputer", "imputer_indicator")
-    assert all(shared) and bool(shared) == (name not in alone)
-    if name.startswith("target"):  # categories, codes and means, one after the other
-        assert len(shared) == 3
+    clone(estimator).fit(_tables(kind)["whole"], NUMBER)
+    if not left_out(name, wanted.split()):
+        assert sorted(set(shared)) == wanted.split()
     if name in ("onehot", "ordinal"):
         shared.clear()
         clone(estimator).fit(WORDS)
-        assert shared == [True]
+        assert shared == ["pieces"]
 
 
 def test_steps_are_split(shared):
+    def taken(f):
+        shared.clear()
+        f()
+        return sorted(set(shared))
+
     y = rng.integers(0, 6, 200_000)
-    LabelEncoder().fit(y).transform(y)
-    assert shared and all(shared)
-    shared.clear()
-    roc_auc_score(np.eye(5, dtype=int)[y[:30_000] % 5], rng.random((30_000, 5)))
-    assert shared == [True]
+    table, scores = np.eye(5, dtype=int)[y[:30_000] % 5], rng.random((30_000, 5))
+    assert taken(lambda: LabelEncoder().fit(y[:99]).transform(y)) == ["values"]
+    assert taken(lambda: classification_report(y, np.sort(y))) == ["agreement"]
+    assert taken(lambda: roc_auc_score(table, scores)) == ["areas"]
+    assert taken(lambda: roc_auc_score(table[:, 0], scores[:, 0])) == ["areas"]
+    assert taken(lambda: roc_auc_score(table, scores, sample_weight=scores[:, 0])) == ["pieces"]
+    assert taken(lambda: OrdinalEncoder().fit(WORDS[:99]).transform(WORDS)) == ["text_codes"]
+    if left_out("target", ["fold_means"]):
+        return
+    for model, target in ((TargetEncoder(), NUMBER), (TargetEncoder(cv=3), LABEL == "low")):
+        assert taken(lambda: model.fit_transform(CODES, target)) == ["count_values", "fold_means", "target_means", "values"]
