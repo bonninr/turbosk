@@ -76,6 +76,32 @@ Speed-up over scikit-learn 1.10.0, 200,000 rows of 20 columns, 23 threads on a 1
 | roc_auc_score, 5 classes | 221.46 | 16.23 | 13.64x |
 | geometric mean | | | **31.57x** |
 
+On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the same 41 cases with 100,000 rows reach **10.06x**. Highest: `transform` of `TargetEncoder` 34.2x, `OrdinalEncoder` 33.4x, `OneHotEncoder` 31.1x. Lowest: `MaxAbsScaler` 3.07x, `Normalizer` 3.21x, `DecisionTreeRegressor` 3.39x.
+
+The steps of a program that learns from a data frame of numbers and words: a `ColumnTransformer` with six encoders and scalers, a forest and boosted trees that learned from 20,000 rows. AMD EPYC 7R13 under Linux, median of 7 rounds with 24 threads and of 5 with 2 threads (`python bench/program.py`).
+
+| 24 threads | 1,300 rows | 50,000 rows | 200,000 rows |
+|---|---|---|---|
+| `ColumnTransformer`, fit | 1.99x | 6.03x | 12.55x |
+| `ColumnTransformer`, transform | 1.86x | 13.46x | 20.02x |
+| `RandomForestClassifier`, predict | 10.33x | 31.34x | 73.37x |
+| the same with `n_jobs=-1` | 19.95x | 2.97x | 5.71x |
+| `GradientBoostingClassifier`, predict | 1.02x | 33.59x | 56.90x |
+| `classification_report` | 4.74x | 3.91x | 13.19x |
+| the whole program | 1.51x | 2.03x | 3.82x |
+
+| 2 threads | 1,300 rows | 50,000 rows | 200,000 rows |
+|---|---|---|---|
+| `ColumnTransformer`, fit | 1.98x | 4.78x | 8.62x |
+| `ColumnTransformer`, transform | 1.85x | 8.19x | 9.62x |
+| `RandomForestClassifier`, predict | 8.32x | 6.03x | 10.32x |
+| the same with `n_jobs=-1` | 14.53x | 3.25x | 6.03x |
+| `GradientBoostingClassifier`, predict | 1.02x | 14.52x | 20.85x |
+| `classification_report` | 4.84x | 3.73x | 14.37x |
+| the whole program | 1.46x | 1.27x | 1.97x |
+
+The whole program fits, trains a forest and predicts. The training is scikit-learn's own code.
+
 ## How it works
 
 Common cases run in C++ loops that do the arithmetic of scikit-learn in the same order, in one pass over `X` that also looks for infinite and missing values. A loop that meets something out of the ordinary hands the call back, so errors and warnings are scikit-learn's own.
