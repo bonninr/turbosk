@@ -1,13 +1,31 @@
 # turbosk
 
-Runs scikit-learn preprocessing and tree predictions in fast loops on all cores. Programs stay as they are, and results are the same bit for bit.
+[![Wheels](https://github.com/bonninr/turbosk/actions/workflows/wheels.yml/badge.svg)](https://github.com/bonninr/turbosk/actions/workflows/wheels.yml) [![Release](https://img.shields.io/github/v/release/bonninr/turbosk)](https://github.com/bonninr/turbosk/releases) [![BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
+
+turbosk runs scikit-learn preprocessing and tree predictions in fast loops on all cores. Programs stay as they are, and results are the same bit for bit. Training of models is scikit-learn's own code.
+
+| Measured on 12 cores | Against scikit-learn |
+|---|---|
+| 41 single calls on 200,000 rows, geometric mean | **37.71x** |
+
+A whole program that trains a forest gains less, **1.51x** to **3.82x** with 24 threads: see [Speed](#speed).
+
+## Install
+
+```
+pip install --find-links https://github.com/bonninr/turbosk/releases/expanded_assets/v0.1.0 \
+    --find-links https://github.com/bonninr/turbonum/releases/expanded_assets/v0.1.0 \
+    turbosk==0.1.0 turbonum==0.1.0
+```
+
+Wheels for Python 3.12 to 3.15 on Linux (x86-64, ARM64), Windows (x86-64, ARM64) and macOS (Intel, Apple silicon). Needs scikit-learn 1.10 and [turbonum](https://github.com/bonninr/turbonum). From source, with a C++20 compiler: `pip install git+https://github.com/bonninr/turbosk`, after the same for turbonum.
+
+## Use
 
 ```python
 import turbosk
 turbosk.install()
 ```
-
-Status: draft. Tested on Linux x64 with Python 3.13 and scikit-learn 1.10. Needs turbonum.
 
 ## What is faster
 
@@ -17,7 +35,12 @@ Status: draft. Tested on Linux x64 with Python 3.13 and scikit-learn 1.10. Needs
 - **Data frames**: all of these, for frames of numbers. The encoders take frames with columns of any kind: text, numbers, categories, booleans, with missing values. `ColumnTransformer` takes the columns out of a frame once and puts the results together on all cores.
 - **Labels and scores**: `OrdinalEncoder` and `OneHotEncoder` on arrays of strings, `LabelEncoder`, `classification_report`, and `roc_auc_score` and `average_precision_score` with several classes.
 
+## Speed
+
 Speed-up over scikit-learn 1.10.0, 200,000 rows of 20 columns, 23 threads on a 12-core AMD Ryzen 9 3900X under Linux, median of 5 rounds (`python bench/bench.py`). Geometric mean of all 41 cases: **37.71x**.
+
+<details>
+<summary>16 transforms</summary>
 
 | `transform` | scikit-learn, ms | turbosk, ms | Faster |
 |---|---|---|---|
@@ -39,6 +62,11 @@ Speed-up over scikit-learn 1.10.0, 200,000 rows of 20 columns, 23 threads on a 1
 | Binarizer | 40.17 | 0.92 | 43.79x |
 | geometric mean | | | **38.57x** |
 
+</details>
+
+<details>
+<summary>11 predictions</summary>
+
 | `predict` | scikit-learn, ms | turbosk, ms | Faster |
 |---|---|---|---|
 | DecisionTreeRegressor | 8.01 | 0.34 | 23.25x |
@@ -54,6 +82,11 @@ Speed-up over scikit-learn 1.10.0, 200,000 rows of 20 columns, 23 threads on a 1
 | KNeighborsClassifier, tree | 112.26 | 3.38 | 33.17x |
 | geometric mean | | | **50.52x** |
 
+</details>
+
+<details>
+<summary>9 fits</summary>
+
 | `fit` | scikit-learn, ms | turbosk, ms | Faster |
 |---|---|---|---|
 | RobustScaler | 121.23 | 3.33 | 36.38x |
@@ -67,6 +100,11 @@ Speed-up over scikit-learn 1.10.0, 200,000 rows of 20 columns, 23 threads on a 1
 | TargetEncoder | 214.96 | 3.73 | 57.55x |
 | geometric mean | | | **28.13x** |
 
+</details>
+
+<details>
+<summary>5 other calls</summary>
+
 | Other calls | scikit-learn, ms | turbosk, ms | Faster |
 |---|---|---|---|
 | TargetEncoder, fit_transform | 305.20 | 12.32 | 24.78x |
@@ -75,6 +113,8 @@ Speed-up over scikit-learn 1.10.0, 200,000 rows of 20 columns, 23 threads on a 1
 | classification_report | 126.96 | 2.48 | 51.26x |
 | roc_auc_score, 5 classes | 221.46 | 16.23 | 13.64x |
 | geometric mean | | | **31.57x** |
+
+</details>
 
 On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the same 41 cases with 100,000 rows reach **10.06x**. Highest: `transform` of `TargetEncoder` 34.2x, `OrdinalEncoder` 33.4x, `OneHotEncoder` 31.1x. Lowest: `MaxAbsScaler` 3.07x, `Normalizer` 3.21x, `DecisionTreeRegressor` 3.39x.
 
@@ -143,19 +183,25 @@ On x86-64 the loops exist for the baseline, for SSE4 and for AVX2, chosen at run
 | `avx2` | AVX2, BMI2, POPCNT | tested, default where it is there |
 | `sse4` | x86-64-v2: SSE4.2, SSSE3, POPCNT | tested, default without AVX2 |
 | `baseline` | what every processor of the platform has | tested, default for the rest |
-| `neon` | ARM64 with NEON | untested, off unless named |
+| `neon` | ARM64 with NEON | experimental, off unless named |
 
 `TURBOSK_BASELINE=1` does the same as `TURBOSK_SIMD=baseline`.
 
 ## Test
 
 ```
-pip install <path to turbonum> .[test]
+pip install git+https://github.com/bonninr/turbonum .[test]
 python -m pytest
 ```
-
-Building needs a C++20 compiler.
 
 ## Roadmap
 
 - Text features and `inverse_transform` with kernels of their own.
+
+Same family: [turbopan](https://github.com/bonninr/turbopan) for pandas, [turbonum](https://github.com/bonninr/turbonum) for numpy, [turbosci](https://github.com/bonninr/turbosci) for scipy.
+
+## Licence
+
+BSD 3-Clause, the licence of scikit-learn itself: see `LICENSE`. `NOTICE` names the works whose formulas and order of operations the code follows, with their licences.
+
+turbosk is an independent project, not affiliated with or endorsed by the scikit-learn project.

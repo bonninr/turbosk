@@ -6,9 +6,30 @@ build-backend = "scikit_build_core.build"
 name = "turbosk"
 version = "0.1.0"
 description = "Runs scikit-learn preprocessing and tree predictions on all cores, with the same results"
+license = "BSD-3-Clause"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{name = "The turbosk developers"}]
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["scikit-learn>=1.10,<1.11", "turbonum>=0.2.0"]
+dependencies = ["scikit-learn>=1.10,<1.11", "turbonum>=0.1.0"]
+keywords = ["scikit-learn", "performance", "simd", "multithreading"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.urls]
+Homepage = "https://github.com/bonninr/turbosk"
+Issues = "https://github.com/bonninr/turbosk/issues"
 
 [project.optional-dependencies]
 test = ["pytest", "pandas>=3"]
