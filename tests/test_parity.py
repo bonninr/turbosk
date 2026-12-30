@@ -195,8 +195,8 @@ def same(x, y):
         if x.dtype == object:  # the bytes would be addresses
             same(x.ravel().tolist(), y.ravel().tolist())
         else:  # outside of the assert, which would print all of the bytes
-            if not X86 and x.dtype.kind == "f":  # numpy's sort writes a NaN of its own there
-                x, y = (np.where(a != a, np.nan, a).astype(a.dtype) for a in (x, y))
+            if not X86 and x.dtype.kind == "f":  # numpy's sort writes a NaN of its own there, and 0.0 and -0.0 in any order
+                x, y = (np.where(a != a, np.nan, a + 0.0).astype(a.dtype) for a in (x, y))
             alike = x.tobytes() == y.tobytes()
             assert alike, _difference(x, y)
     elif isinstance(x, dict):
