@@ -1,5 +1,6 @@
 """Every accelerated method against scikit-learn itself, bit for bit."""
 import pickle
+import platform
 import warnings
 import zlib
 
@@ -163,6 +164,9 @@ def outcome(f):
     return result, sorted({str(w.message) for w in seen})
 
 
+X86 = platform.machine().lower() in ("x86_64", "amd64")
+
+
 def _difference(x, y):
     """How far apart two arrays of a kind are, in one line."""
     size, (x, y) = x.itemsize, (np.frombuffer(a.tobytes(), np.uint8).reshape(-1, a.itemsize) for a in (x, y))
@@ -191,6 +195,8 @@ def same(x, y):
         if x.dtype == object:  # the bytes would be addresses
             same(x.ravel().tolist(), y.ravel().tolist())
         else:  # outside of the assert, which would print all of the bytes
+            if not X86 and x.dtype.kind == "f":  # numpy's sort writes a NaN of its own there
+                x, y = (np.where(a != a, np.nan, a).astype(a.dtype) for a in (x, y))
             alike = x.tobytes() == y.tobytes()
             assert alike, _difference(x, y)
     elif isinstance(x, dict):

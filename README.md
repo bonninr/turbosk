@@ -155,7 +155,7 @@ Common cases run in C++ loops that do the arithmetic of scikit-learn in the same
 - **Quantiles**: a sample of the rows says between which values each quantile lies, one pass collects these, and numpy applies its formula to them.
 - **`PowerTransformer`**: one search per column on threads of its own, with the logarithms taken once. All logarithms and powers come from numpy's own loops.
 - **Sums of columns** (`StandardScaler.fit`, the mean in `SimpleImputer`): several columns at once, row after row as in numpy.
-- **Rounding**: compilers for ARM may round a product and a sum once. Loops that stand in for compiled code are compared with it once in a process, as soon as there is enough to do for them. Before that, and where a bit differs, scikit-learn does the work.
+- **Rounding**: compilers for ARM may round a product and a sum once. Loops that stand in for compiled code are compared with it once in a process, as soon as there is enough to do for them. Before that, and where a bit differs, scikit-learn does the work. On ARM64 numpy's sort writes a NaN with other bits; among the categories of an encoder turbosk keeps the usual one.
 - **Small calls**: most of their time goes to checks. The names of features and parameters, signatures and the counts of a report are found out once.
 - **ROC areas**: scores are put in order digit by digit, for all classes at once.
 

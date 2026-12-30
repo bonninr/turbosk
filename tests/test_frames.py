@@ -484,7 +484,9 @@ def test_who_does_the_work(shared):  # noqa: F811
         assert taken(lambda: clone(encoder).fit(PEOPLE[KINDS]).transform(PEOPLE[KINDS])) >= {"number_objects", "spread"}
     assert "places" in taken(lambda: OneHotEncoder().fit(PEOPLE[KINDS]).transform(PEOPLE[KINDS]))
     found = taken(lambda: TRANSFORMERS["dense"]().fit_transform(PEOPLE, y))
-    assert found >= {"number_objects", "spread", "beside", "windows", "each", "quantiles", "bins"}
+    assert found >= {"number_objects", "spread", "beside", "windows", "each", "bins"}
+    if not left_out("quantile", ["quantiles"]):
+        assert "quantiles" in found
     if not left_out("target", ["fold_means"]):
         assert "fold_means" in found
 
