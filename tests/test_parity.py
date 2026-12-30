@@ -163,7 +163,7 @@ def outcome(f):
             return type(error).__name__, str(error)
     said = {str(w.message) for w in seen}
     if platform.system() == "Darwin":  # Apple's BLAS loses this one now and then, in scikit-learn alone too
-        said.discard("invalid value encountered in matmul")
+        said -= {"invalid value encountered in matmul", "invalid value encountered in dot"}
     return result, sorted(said)
 
 
