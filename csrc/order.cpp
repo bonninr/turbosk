@@ -22,6 +22,21 @@ struct Kept {  // a list that grows without a look at what it held
   }
 };
 
+// What a thread knows of a column, and of all of them. Outside of windows_of,
+// where a compiler for Windows on ARM fails.
+template <class T>
+struct Column {
+  T least = std::numeric_limits<T>::infinity(), most = -std::numeric_limits<T>::infinity();
+  i64 missing = 0;
+};
+
+template <class T>
+struct Part {
+  std::vector<Column<T>> columns;
+  std::vector<Kept<T>> kept;
+  std::vector<i64> below;
+};
+
 constexpr i64 kAround = 6;  // ranks that are found around each quantile
 
 // For each column: how many values it has without NaN, the least and the
@@ -81,18 +96,9 @@ py::object windows_of(const Table<T>& x, const std::vector<double>& fractions, i
       return true;
     });
 
-    struct Column {
-      T least = infinity, most = -infinity;
-      i64 missing = 0;
-    };
-    struct Part {
-      std::vector<Column> columns;
-      std::vector<Kept<T>> kept;
-      std::vector<i64> below;
-    };
-    std::vector<Part> parts(static_cast<std::size_t>(std::max(1, threads)));
+    std::vector<Part<T>> parts(static_cast<std::size_t>(std::max(1, threads)));
     fine = fine && share(n, kTile, threads, [&](i64 lo, i64 hi) {
-      Part& part = parts[static_cast<std::size_t>(slot())];
+      Part<T>& part = parts[static_cast<std::size_t>(slot())];
       if (part.columns.empty()) {
         part.columns.resize(static_cast<std::size_t>(m));
         part.kept.resize(static_cast<std::size_t>(m));
@@ -104,7 +110,7 @@ py::object windows_of(const Table<T>& x, const std::vector<double>& fractions, i
         turn(x, at, rows, tile);
         for (i64 j = 0; j < m; ++j) {
           const T* const own = tile + j * kTile;
-          Column& column = part.columns[static_cast<std::size_t>(j)];
+          Column<T>& column = part.columns[static_cast<std::size_t>(j)];
           if (!float_loops<T>().limits(own, rows, column.least, column.most, column.missing)) return false;
           Kept<T>& kept = part.kept[static_cast<std::size_t>(j)];
           kept.size += float_loops<T>().collect(own, rows, count, from.data() + j * count, to.data() + j * count, kept.end(kTile + 8),
@@ -116,10 +122,10 @@ py::object windows_of(const Table<T>& x, const std::vector<double>& fractions, i
 
     if (fine) {
       for (i64 j = 0; j < m; ++j) {
-        Column all;
-        for (const Part& part : parts) {
+        Column<T> all;
+        for (const Part<T>& part : parts) {
           if (part.columns.empty()) continue;
-          const Column& one = part.columns[static_cast<std::size_t>(j)];
+          const Column<T>& one = part.columns[static_cast<std::size_t>(j)];
           all = {std::min(all.least, one.least), std::max(all.most, one.most), all.missing + one.missing};
         }
         counted[j] = n - all.missing, low[j] = all.least, high[j] = all.most;
@@ -128,7 +134,7 @@ py::object windows_of(const Table<T>& x, const std::vector<double>& fractions, i
         for (i64 k = lo; k < hi; ++k) {
           const i64 j = k / count, valid = counted[j];
           i64 below = 0, room = 0;
-          for (const Part& part : parts) {
+          for (const Part<T>& part : parts) {
             if (part.columns.empty()) continue;
             below += part.below[static_cast<std::size_t>(k)];
             room += part.kept[static_cast<std::size_t>(j)].size;
@@ -138,7 +144,7 @@ py::object windows_of(const Table<T>& x, const std::vector<double>& fractions, i
           T* const all = scratch<T>(1, room + 8);
           T* end = all;
           i64 other = 0;
-          for (const Part& part : parts) {
+          for (const Part<T>& part : parts) {
             if (part.columns.empty()) continue;
             const Kept<T>& kept = part.kept[static_cast<std::size_t>(j)];
             end += float_loops<T>().collect(kept.items.get(), kept.size, 1, &from[static_cast<std::size_t>(k)], &to[static_cast<std::size_t>(k)], end, &other);
