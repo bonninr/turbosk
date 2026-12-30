@@ -449,6 +449,9 @@ def test_without_threads(way):
     none has room for a stack of 2^47 bytes."""
     import resource
 
+    if way == "none" and sys.platform == "darwin":
+        pytest.skip("macOS refuses such a limit")
+
     def limit():
         if way == "none":
             resource.setrlimit(resource.RLIMIT_STACK, (1 << 47, resource.getrlimit(resource.RLIMIT_STACK)[1]))
@@ -485,14 +488,14 @@ def test_with_few_threads(given, monkeypatch):
 def test_first_calls_are_small(kind, method, monkeypatch):
     """A comparison of the rounding takes longer than a few small calls: until
     it pays, scikit-learn does the work. Its own calls count once."""
-    y = X[:500, 0] * X[:500, 1]
+    y, alike = X[:500, 0] * X[:500, 1], turbosk._rounding.rounds_alike("boosting")
     model, asked = kind(n_estimators=10, random_state=0).fit(X[:500], y if kind is GradientBoostingRegressor else y > 0), []
     monkeypatch.setattr(turbosk._rounding, "LEAST", {"boosting": 10 * 2500})
     monkeypatch.setattr(turbosk._rounding, "_asked", {"boosting": 0})
-    monkeypatch.setattr(turbosk._kernels, "rounds_alike", lambda name: asked.append(name) or True)
+    monkeypatch.setattr(turbosk._kernels, "rounds_alike", lambda name: asked.append(name) or alike)
     for calls in (0, 0, 1, 2):
         check(lambda: getattr(model, method)(X[:1000]))
-        assert len(asked) == calls
+        assert len(asked) == calls if alike else bool(asked) == bool(calls)  # else scikit-learn asks within its own code too
 
 
 def test_filters_of_warnings():
