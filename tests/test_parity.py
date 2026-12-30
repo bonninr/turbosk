@@ -161,7 +161,10 @@ def outcome(f):
             result = f()
         except Exception as error:
             return type(error).__name__, str(error)
-    return result, sorted({str(w.message) for w in seen})
+    said = {str(w.message) for w in seen}
+    if platform.system() == "Darwin":  # Apple's BLAS loses this one now and then, in scikit-learn alone too
+        said.discard("invalid value encountered in matmul")
+    return result, sorted(said)
 
 
 X86 = platform.machine().lower() in ("x86_64", "amd64")
